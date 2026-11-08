@@ -120,7 +120,7 @@ try {
   $qrel = Get-Release $QdbRepo 'latest'
   $qzip = Join-Path $Temp 'QuestieDB-Forever.zip'
   $qman = Join-Path $Temp 'release.json'
-  $null = Save-Asset $qrel 'QuestieDB-Forever.zip' $qzip
+  $null = Save-Asset $qrel 'QuestieDB*Forever.zip' $qzip   # QuestieDB-<ver>-Forever.zip since 1.0.11
   $null = Save-Asset $qrel 'release.json' $qman
   $manifest = Get-Content -Raw -Path $qman | ConvertFrom-Json
   $expected = @($manifest.questiedb.artifacts | Where-Object { $_.flavor -eq 'Forever' })[0].sha256
