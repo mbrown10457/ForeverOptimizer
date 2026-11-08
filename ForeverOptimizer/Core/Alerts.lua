@@ -19,7 +19,7 @@ local lastAt = {}
 A.fired = {}   -- session log of alerts (kind, text, t)
 
 local SOUNDS = {
-    rare = "RAID_WARNING", respawn = "READY_CHECK", bags = "IG_QUEST_LOG_OPEN", ammo = "RAID_WARNING", shards = "RAID_WARNING", custom = "RAID_WARNING",
+    rare = "RAID_WARNING", respawn = "READY_CHECK", bags = "IG_QUEST_LOG_OPEN", ammo = "RAID_WARNING", shards = "RAID_WARNING", custom = "RAID_WARNING", flight = "READY_CHECK",
 }
 local SOUND_IDS = { RAID_WARNING = 8959, READY_CHECK = 8960, IG_QUEST_LOG_OPEN = 844 }
 

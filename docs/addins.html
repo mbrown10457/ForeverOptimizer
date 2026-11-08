@@ -124,7 +124,7 @@ footer { margin-top: 56px; color: var(--fg-3); font-size: 13px; font-family: var
 
 <div class="wrap">
 <header>
-  <div class="eyebrow">World of Warcraft: Forever &middot; addon &middot; <span id="ver">v0.19.5</span></div>
+  <div class="eyebrow">World of Warcraft: Forever &middot; addon &middot; <span id="ver">v0.19.6</span></div>
   <h1>ForeverOptimizer Add-in Catalog</h1>
   <p class="sub">One core, many add-ins. Every module below records something from your own play and turns it into a number on the HUD or a <code>/fo</code> command. This page is the full list of what exists, how the pieces fit, and the open slots where a new add-in is wanted.</p>
   <div class="facts">
@@ -282,6 +282,7 @@ const ADDINS = [
  {a:"Character",n:"Training planner",s:"ok",f:"Character/TrainingPlanner.lua",t:"Character",c:["plan","skip","proftrain","goal"],w:"Training costs ahead by level, ranks that are cheap to skip, profession training not yet learned, and savings goals such as the mount."},
  {a:"Character",n:"Consumable tracker",s:"ok",f:"Character/ConsumableTracker.lua",c:["consumables"],w:"Spend on food, drink, potions and buffs against the XP and kill rate while buffed versus not."},
  {a:"Character",n:"Progression planner",s:"part",f:"Character/ProgressionPlanner.lua",t:"Character",c:["eta","rep","hearth"],w:"Time to level from your recent rate, reputation sources and kills to next standing, hearth and travel suggestions from recorded legs.",g:"No flight-path graph yet."},
+ {a:"Character",n:"Flight timer",s:"live",f:"Character/FlightTimer.lua",t:"Overview",c:["flight"],w:"How long the flight takes, so you know how long you can step away. The taxi map's node list gives the node you stand at, a hook on TakeTaxiNode the destination, and losing control on a taxi starts the clock; landing records the duration per route. The next flight on that route (or its return trip) shows a countdown bar with the landing time and sounds an alert shortly before landing (default 20 s); a first flight shows the elapsed time. The Overview tab carries the same line; /fo flight lists every timed route with its range.",g:"Durations are learned, nothing is shipped: the first flight on each route only times it. TakeTaxiNode hook and the Current node state need the live flight map to confirm."},
  {a:"Character",n:"Rotation optimizer",s:"ok",f:"Character/Rotation.lua, Data/Rotations.lua",t:"Character buttons",c:["rotation","build","spell"],w:"Leveling priority for all nine classes with damage per mana from the seed and your measured numbers, talent builds checked against your points level by level, spell lookup with ranks and costs.",g:"Rotations are first drafts to tune against real data."},
  {a:"Character",n:"Rune discovery",s:"live",f:"Character/Runes.lua",c:["runes"],w:"Diffs every Engrave spell and rune ability for your class against the spellbook. A new one is announced, flashed, noted and saved with level, zone and position.",g:"Nobody knows yet how Forever hands runes out."},
  // Classes

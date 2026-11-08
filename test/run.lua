@@ -9,7 +9,7 @@ local function outHas(pat) for i = #S.out, 1, -1 do if S.out[i]:find(pat, 1, tru
 local function noErrors(label) check(#S.errors == 0, label .. " (no handler errors)") if #S.errors > 0 then for _, e in ipairs(S.errors) do print("   " .. e) end S.errors = {} end end
 
 local FO, order = S.loadAddon("ForeverOptimizer")
-check(#order == 61, "loaded " .. #order .. " files from TOC")
+check(#order == 62, "loaded " .. #order .. " files from TOC")
 check(#FO.modules >= 26, #FO.modules .. " modules registered")
 check(ForeverOptimizerDB == nil or true, "pre-login")
 
@@ -823,6 +823,52 @@ do
     FO.state.frames.auction = false
     S.ahItems = {}
     noErrors("deal finder")
+
+    -- Flight timer: first flight timed, second flight estimated with a landing alert, return trip borrows the estimate
+    local FT = FO.FlightTimer
+    S.taxiNodes = { { slotIndex = 1, name = "Camp Taurajo", state = 0 }, { slotIndex = 2, name = "Orgrimmar", state = 1 }, { slotIndex = 3, name = "The Crossroads", state = 1 } }
+    S.fire("TAXIMAP_OPENED")
+    TakeTaxiNode(2)
+    S.onTaxi = true
+    S.fire("PLAYER_CONTROL_LOST") S.advance(1)
+    check(FT.flight and FT.flight.from == "Camp Taurajo" and FT.flight.to == "Orgrimmar" and FT.flight.est == nil and outHas("first flight on this route"), "flight starts from the current node to the clicked one, untimed")
+    S.advance(90)
+    local line = FT:Line() or ""
+    check(line:find("Camp Taurajo -> Orgrimmar", 1, true) and line:find("timing it", 1, true), "HUD line shows the route and elapsed time (" .. line:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "") .. ")")
+    local sounds0, flashes0 = #S.sounds, #S.flashes
+    S.advance(210)
+    S.onTaxi = false
+    S.fire("PLAYER_CONTROL_GAINED")
+    local r = FT.db.routes["Camp Taurajo|Orgrimmar"]
+    check(FT.flight == nil and r and r.n == 1 and r.total >= 299 and r.total <= 303 and outHas("landed: Camp Taurajo -> Orgrimmar in 05:0"), "landing records the route duration (" .. tostring(r and r.total) .. " s)")
+    check(#S.sounds == sounds0, "no landing alert on an untimed flight")
+    S.fire("TAXIMAP_OPENED") TakeTaxiNode(2) S.onTaxi = true S.fire("PLAYER_CONTROL_LOST") S.advance(1)
+    check(FT.flight and FT.flight.est and FT.flight.est >= 299 and outHas("about 05:0") and outHas("lands around"), "second flight shows the estimate and landing time")
+    S.advance(260)
+    check(#S.sounds == sounds0 and (FT:Line() or ""):find("left", 1, true), "bar counts down, no alert yet")
+    S.advance(30)
+    check(#S.sounds == sounds0 + 1 and S.flashes[#S.flashes]:find("landing at Orgrimmar", 1, true), "alert sounds 20 s before the estimated landing")
+    S.advance(20)
+    check((FT:Line() or ""):find("landing", 1, true), "past the estimate the bar says landing")
+    S.onTaxi = false S.fire("PLAYER_CONTROL_GAINED")
+    check(FT.db.routes["Camp Taurajo|Orgrimmar"].n == 2 and outHas("(2 flights, avg 05:0"), "second flight folded into the average")
+    -- return trip: Orgrimmar is now the current node
+    S.taxiNodes = { { slotIndex = 1, name = "Camp Taurajo", state = 1 }, { slotIndex = 2, name = "Orgrimmar", state = 0 } }
+    S.fire("TAXIMAP_OPENED") TakeTaxiNode(1) S.onTaxi = true S.fire("PLAYER_CONTROL_LOST") S.advance(1)
+    check(FT.flight and FT.flight.from == "Orgrimmar" and FT.flight.to == "Camp Taurajo" and FT.flight.reverse and outHas("from the return trip"), "return trip borrows the outbound estimate")
+    S.advance(100) S.onTaxi = false S.fire("PLAYER_CONTROL_GAINED")
+    SlashCmdList.FOREVEROPTIMIZER("flight")
+    check(outHas("2 routes timed") and outHas("Orgrimmar") and outHas("2 flights"), "/fo flight lists the timed routes")
+    SlashCmdList.FOREVEROPTIMIZER("flight warn 45")
+    check(FT.db.settings.warn == 45, "/fo flight warn sets the warning lead")
+    -- /reload mid-flight: no pending click, destination read at landing
+    S.onTaxi = true
+    S.fire("PLAYER_ENTERING_WORLD") S.advance(2)
+    check(FT.flight and FT.flight.to == "?", "a flight found at login runs with an unknown destination")
+    S.onTaxi = false S.fire("PLAYER_CONTROL_GAINED")
+    check(FT.flight == nil, "and lands normally")
+    S.taxiNodes = {}
+    noErrors("flight timer")
     C_Item.RequestLoadItemDataByID = savedReq
     FO.state.frames.auction = false
     S.ahItems = {}

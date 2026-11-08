@@ -230,7 +230,14 @@ function GetBindLocation() return P.bind end
 function GetUnitSpeed() return P.speed end
 function UnitIsDeadOrGhost() return P.dead or P.ghost end
 function UnitIsGhost() return P.ghost end
-function UnitOnTaxi() return false end
+function UnitOnTaxi() return S.onTaxi == true end
+-- Taxi map: S.taxiNodes = { { slotIndex=, name=, state= (0 current) }, ... }; TakeTaxiNode is hooked by the addon
+S.taxiNodes = {}
+function GetTaxiMapID() return 1414 end
+function TakeTaxiNode(slot) S.taxiTaken = slot end
+C_TaxiMap = { GetAllTaxiNodes = function() return S.taxiNodes end }
+Enum = Enum or {}
+Enum.FlightPathState = { Current = 0, Reachable = 1, Unreachable = 2 }
 function UnitPower() return 800 end
 function UnitPowerMax() return 1000 end
 function IsInInstance() return P.inInstance, P.inInstance and "party" or "none" end

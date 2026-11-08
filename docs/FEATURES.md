@@ -1,4 +1,4 @@
-# ForeverOptimizer add-ins (v0.19.5)
+# ForeverOptimizer add-ins (v0.19.6)
 
 Generated from `docs/addins.html` by `scripts/build_features.js`. The browsable version with filters and the architecture diagram is at https://mbrown10457.github.io/ForeverOptimizer/addins.html.
 
@@ -64,6 +64,7 @@ Status: **ready** = built and exercised by the offline harness; **live check** =
 | Training planner | ready | Training costs ahead by level, ranks that are cheap to skip, profession training not yet learned, and savings goals such as the mount. | `/fo plan`, `/fo skip`, `/fo proftrain`, `/fo goal` | `Character/TrainingPlanner.lua`; HUD: Character |
 | Consumable tracker | ready | Spend on food, drink, potions and buffs against the XP and kill rate while buffed versus not. | `/fo consumables` | `Character/ConsumableTracker.lua` |
 | Progression planner | partial | Time to level from your recent rate, reputation sources and kills to next standing, hearth and travel suggestions from recorded legs. *Gap: No flight-path graph yet.* | `/fo eta`, `/fo rep`, `/fo hearth` | `Character/ProgressionPlanner.lua`; HUD: Character |
+| Flight timer | live check | How long the flight takes, so you know how long you can step away. The taxi map's node list gives the node you stand at, a hook on TakeTaxiNode the destination, and losing control on a taxi starts the clock; landing records the duration per route. The next flight on that route (or its return trip) shows a countdown bar with the landing time and sounds an alert shortly before landing (default 20 s); a first flight shows the elapsed time. The Overview tab carries the same line; /fo flight lists every timed route with its range. *Gap: Durations are learned, nothing is shipped: the first flight on each route only times it. TakeTaxiNode hook and the Current node state need the live flight map to confirm.* | `/fo flight` | `Character/FlightTimer.lua`; HUD: Overview |
 | Rotation optimizer | ready | Leveling priority for all nine classes with damage per mana from the seed and your measured numbers, talent builds checked against your points level by level, spell lookup with ranks and costs. *Gap: Rotations are first drafts to tune against real data.* | `/fo rotation`, `/fo build`, `/fo spell` | `Character/Rotation.lua, Data/Rotations.lua`; HUD: Character buttons |
 | Rune discovery | live check | Diffs every Engrave spell and rune ability for your class against the spellbook. A new one is announced, flashed, noted and saved with level, zone and position. *Gap: Nobody knows yet how Forever hands runes out.* | `/fo runes` | `Character/Runes.lua` |
 
@@ -117,4 +118,4 @@ Status: **ready** = built and exercised by the offline harness; **live check** =
 | Buff and debuff uptime | open slot | Per-fight uptime of your own buffs, Hunter's Mark, curses and Power Word: Fortitude, from aura events in the combat log. |  |  |
 | Your idea | open slot | Anything that turns something you can observe in game into a number that changes how you play. Open a proposal with the button at the top. |  |  |
 
-Totals: 36 ready, 16 live check, 5 partial, 12 open slots.
+Totals: 36 ready, 17 live check, 5 partial, 12 open slots.
