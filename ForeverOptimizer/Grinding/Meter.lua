@@ -12,6 +12,10 @@ local band = bit.band
 -- Hellfire, friendly fire) is ignored. Nothing is synced between players: each
 -- copy of the addon sees what its own combat log sees, which for a duo in the
 -- open world is everything.
+--
+-- Without a readable combat log (Forever) the rows come from Blizzard's own
+-- damage meter through Core.DamageMeter: the last fight and the overall
+-- session arrive as totals when combat ends, pets already folded into owners.
 -- ===========================================================================
 local M = FO:NewModule("Grinding.Meter", {
     account = "meter",
@@ -31,6 +35,12 @@ M.cur, M.last, M.total = NewSeg(), nil, NewSeg()
 M.hidden = 0           -- events whose amount was a secret value
 M.fights = 0
 M.view = { scope = "fight", mine = false }   -- HUD buttons: scope fight|last|session, mine = my spell breakdown
+
+function M:UseDM() local d = FO.DamageMeter return d ~= nil and d:Preferred() end
+local function InCombat()
+    if UnitAffectingCombat then local ok, r = pcall(UnitAffectingCombat, "player") if ok then return r == true end end
+    return InCombatLockdown and InCombatLockdown() == true or false
+end
 
 local myGUID
 local owners = {}      -- pet GUID -> { guid, name } of the owning player
@@ -101,6 +111,32 @@ function M:EndSegment(now)
     self.cur = NewSeg()
 end
 
+-- A meter segment from a Core.DamageMeter snapshot: allied sources only, my spells by name
+function M:SegFromSnap(snap)
+    local seg = { rows = {}, dmg = 0, heal = 0, time = snap.duration or 1, ended = true, dm = true, start = snap.at, last = snap.at }
+    for guid, s in pairs(snap.rows) do
+        if not s.enemy and (s.dmg > 0 or s.heal > 0) then
+            local r = { guid = s.mine and (myGUID or guid) or guid, name = s.name, dmg = s.dmg, heal = s.heal, over = 0, pet = 0, spells = {} }
+            if s.mine then
+                for _, sp in pairs(snap.spells.dmg) do
+                    if sp.pet then r.pet = r.pet + sp.amount end
+                    r.spells[sp.name] = (r.spells[sp.name] or 0) + sp.amount
+                end
+                if self.db.mode == "hps" then
+                    for k in pairs(r.spells) do r.spells[k] = nil end
+                    for _, sp in pairs(snap.spells.heal) do r.spells[sp.name] = (r.spells[sp.name] or 0) + sp.amount end
+                end
+                if s.class and RAID_CLASS_COLORS and RAID_CLASS_COLORS[s.class] and RAID_CLASS_COLORS[s.class].colorStr then classCache[r.guid] = "|c" .. RAID_CLASS_COLORS[s.class].colorStr end
+            elseif s.class and RAID_CLASS_COLORS and RAID_CLASS_COLORS[s.class] and RAID_CLASS_COLORS[s.class].colorStr then
+                classCache[r.guid] = "|c" .. RAID_CLASS_COLORS[s.class].colorStr
+            end
+            seg.rows[r.guid] = r
+            seg.dmg, seg.heal = seg.dmg + s.dmg, seg.heal + s.heal
+        end
+    end
+    return seg
+end
+
 local function Add(ev, field)
     local amt = ev.amount
     if amt == nil then M.hidden = M.hidden + 1 return end
@@ -110,7 +146,8 @@ local function Add(ev, field)
     if M.cur.last and now - M.cur.last > GAP then M:EndSegment(now) end
     local eff, over = amt, 0
     if field == "heal" then over = ev.over or 0 eff = math.max(0, amt - over) end
-    for _, seg in ipairs({ M.cur, M.total }) do
+    -- with Blizzard's meter in use the live fight is the only estimate kept; last fight and session come from it exactly
+    for _, seg in ipairs(M:UseDM() and { M.cur } or { M.cur, M.total }) do
         if not seg.start then seg.start = now end
         seg.last = now
         local r = Row(seg, guid, name)
@@ -129,6 +166,9 @@ M.messages = {
         Add(ev, "dmg")
     end,
     FO_CL_HEAL = function(self, ev) Add(ev, "heal") end,
+    FO_DM_FIGHT = function(self, snap) if self:UseDM() then self.last = self:SegFromSnap(snap) self.cur = NewSeg() self.fights = FO.DamageMeter.fights end end,
+    FO_DM_OVERALL = function(self, snap) if self:UseDM() then self.total = self:SegFromSnap(snap) end end,
+    FO_DM_RESET = function(self) self:Reset(true) end,
 }
 
 M.events = {
@@ -149,15 +189,23 @@ function M:OnEnable()
     end
 end
 
-function M:Reset()
+function M:Reset(fromDM)
     self.cur, self.last, self.total = NewSeg(), nil, NewSeg()
     self.hidden, self.fights = 0, 0
+    if not fromDM and self:UseDM() then FO.DamageMeter:Reset() end   -- Blizzard's overall session resets with ours
 end
 
-function M:Available() return FO.CombatLog and FO.CombatLog.available end
+function M:Available() return (FO.CombatLog and FO.CombatLog.available) or self:UseDM() end
+
+function M:Source()
+    if self:UseDM() then return "Blizzard damage meter (totals when each fight ends)" end
+    if not self:Available() then return "combat log unavailable" end
+    return FO.CombatLog.estimated and "estimated (no combat log)" or "combat log live"
+end
 
 -- Active seconds of a segment; the session total adds the live segment on top of the closed ones
 function M:Duration(seg)
+    if seg.dm then return math.max(1, seg.time or 1) end
     if seg == self.total then
         local live = self.cur.start and ((self.cur.last or self.cur.start) - self.cur.start) or 0
         return math.max(1, seg.time + live)
@@ -182,11 +230,16 @@ function M:Table(seg, field)
     return rows, dur, total
 end
 
+-- Segment and label for a scope; the third value says a fight is running whose totals are not in yet
 local function Which(arg)
     arg = (arg or ""):lower()
     if arg == "" then arg = M.view.scope or "fight" end
     if arg:find("session") or arg:find("total") then return M.total, "session" end
     if arg:find("last") then return M.last or M.cur, "last fight" end
+    if M:UseDM() then
+        if M.cur.start then return M.cur, "fight (live estimate)", true end
+        return M.last or M.cur, M.last and "last fight" or "fight", InCombat()
+    end
     if M.cur.start then return M.cur, "fight" end
     return M.last or M.cur, M.last and "last fight" or "fight"
 end
@@ -228,11 +281,12 @@ end
 function M:Lines()
     if not self:Available() then return { "|cffaaaaaacombat log unavailable|r" } end
     local mode = (self.db.mode == "hps") and "heal" or "dmg"
-    local seg, label = Which("")
+    local seg, label, fighting = Which("")
     local rows, dur, total = self:Table(seg, mode)
     if self.view.mine then return self:MineLines(seg, mode, label, dur) end
     local out = { string.format("|cffffd100%s|r %s %s  total %s%s", mode == "dmg" and "DPS" or "HPS", label, U.FormatDuration(dur), Short(total),
                                 self.hidden > 0 and string.format("  |cffff6060%d hidden|r", self.hidden) or "") }
+    if fighting then out[#out + 1] = "|cffaaaaaafighting: totals arrive when combat ends|r" end
     if #rows == 0 then out[#out + 1] = "no group " .. (mode == "dmg" and "damage" or "healing") .. " yet" return out end
     for i = 1, math.min(#rows, self.db.rows or 8) do
         local r = rows[i]
@@ -246,11 +300,12 @@ end
 
 local function PrintTable(field, arg)
     if not M:Available() then print("combat log not available on this client; see /fo combatlog.") return end
-    local seg, label = Which(arg)
+    local seg, label, fighting = Which(arg)
     local rows, dur, total = M:Table(seg, field)
     local word = field == "dmg" and "damage" or "healing"
-    print("%s, %s (%s active): %s %s%s", field == "dmg" and "DPS" or "HPS", label, U.FormatDuration(dur), Short(total), word,
-          M.hidden > 0 and string.format(", %d amounts hidden by the client", M.hidden) or "")
+    print("%s, %s (%s active): %s %s%s%s", field == "dmg" and "DPS" or "HPS", label, U.FormatDuration(dur), Short(total), word,
+          M.hidden > 0 and string.format(", %d amounts hidden by the client", M.hidden) or "",
+          fighting and "; a fight is running, its totals arrive when combat ends" or "")
     if #rows == 0 then print("  no group %s recorded. Party and raid members count once their events reach your combat log.", word) return end
     for i, r in ipairs(rows) do
         local extra = ""
@@ -281,7 +336,7 @@ M.commands = {
             local pets = 0
             for _ in pairs(owners) do pets = pets + 1 end
             print("meter: %s | %s | %d fights this session, %s active | %d pets mapped to owners | %d hidden amounts | HUD mode %s, %d rows",
-                  self:Available() and (FO.CombatLog.estimated and "estimated (no combat log)" or "combat log live") or "combat log unavailable", self.cur.start and "in a fight" or "idle",
+                  self:Source(), (self.cur.start or (self:UseDM() and InCombat())) and "in a fight" or "idle",
                   self.fights, U.FormatDuration(self:Duration(self.total)), pets, self.hidden, (self.db.mode or "dps"):upper(), self.db.rows or 8)
         end,
     },

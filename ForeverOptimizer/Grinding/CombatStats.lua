@@ -10,9 +10,43 @@ local print = FO:Printer("Grinding")
 --   to early refresh or the target dying), auto-shot / wand clipping.
 -- Class modules read CS:Stats() for their lines; MobDatabase gets FO_FIGHT.
 -- Everything here is per session; lifetime per-spell totals go to db.lifetime.
+--
+-- When the combat log is absent or hides its amounts (Forever), hit, crit, tick
+-- and cast counts still come from the UNIT_COMBAT feed while the amounts come
+-- from Blizzard's damage meter (Core.DamageMeter): the overall session read at
+-- the end of each fight, minus the reading taken when this session started.
 -- ===========================================================================
 local CS = FO:NewModule("Grinding.CombatStats", { account = "combat", defaults = { lifetime = {} } })
 FO.CombatStats = CS
+CS.dm = { base = nil, now = nil }   -- Core.DamageMeter overall snapshots: at session start, latest
+
+function CS:UseDM() local d = FO.DamageMeter return d ~= nil and d:Preferred() end
+
+-- Amounts this session from the damage meter: per spell name, by source, taken, healing
+local function DMDelta(self)
+    local now, base = self.dm.now, self.dm.base
+    if not now then return nil end
+    local out = { spells = {}, heals = {}, player = 0, pet = 0, taken = 0, heal = 0 }
+    local function prev(field, id) local b = base and base.spells[field][id] return b and b.amount or 0 end
+    for id, sp in pairs(now.spells.dmg) do
+        local d = sp.amount - prev("dmg", id)
+        if d > 0 then
+            local e = out.spells[sp.name]
+            if not e then e = { amount = 0, pet = sp.pet } out.spells[sp.name] = e end
+            e.amount = e.amount + d
+            if sp.pet then out.pet = out.pet + d else out.player = out.player + d end
+        end
+    end
+    for id, sp in pairs(now.spells.heal) do
+        local d = sp.amount - prev("heal", id)
+        if d > 0 then out.heals[sp.name] = (out.heals[sp.name] or 0) + d out.heal = out.heal + d end
+    end
+    local mine, mineBase
+    for _, r in pairs(now.rows) do if r.mine then mine = r end end
+    if base then for _, r in pairs(base.rows) do if r.mine then mineBase = r end end end
+    out.taken = math.max(0, (mine and mine.taken or 0) - (mineBase and mineBase.taken or 0))
+    return out
+end
 
 local AUTO_SPELLS = { ["Auto Shot"] = "ranged", ["Shoot"] = "ranged" }
 local FIGHT_TIMEOUT = 120
@@ -101,6 +135,8 @@ end
 CS.messages = {
     FO_SESSION_START = function(self) self:Reset() end,
     FO_SESSION_END = function(self) self:Archive() end,
+    FO_DM_OVERALL = function(self, snap) self.dm.now = snap end,
+    FO_DM_RESET = function(self) self.dm.base, self.dm.now = nil, nil end,
 
     FO_CL_DAMAGE = function(self, ev)
         local s, now = self.s, GetTime()
@@ -217,6 +253,7 @@ end
 
 function CS:Reset()
     self.s = Fresh()
+    self.dm.base = self.dm.now
     for k in pairs(active) do active[k] = nil end
     for k in pairs(fights) do fights[k] = nil end
 end
@@ -236,44 +273,87 @@ function CS:Archive()
     for name, h in pairs(self.s.heal) do fold(name, { heals = h.n, healed = h.total, over = h.over }) end
     for name, m in pairs(self.s.mana) do fold(name, { casts = m.casts, mana = m.mana }) end
     for name, d in pairs(self.s.dots) do fold(name, { applied = d.applied, dotTicks = d.ticks, wasted = d.wasted }) end
+    local dm = self:UseDM() and DMDelta(self)
+    if dm then
+        for name, e in pairs(dm.spells) do fold(name, { dmg = e.amount }) end
+        for name, amt in pairs(dm.heals) do fold(name, { healed = amt }) end
+    end
 end
 
 function CS:Available()
+    if self:UseDM() then return self.dm.now ~= nil end
     return FO.CombatLog and FO.CombatLog.available and not FO.CombatLog.amountsHidden
+end
+
+function CS:Source()
+    if self:UseDM() then return "Blizzard damage meter amounts, UNIT_COMBAT counts" end
+    return FO.CombatLog and FO.CombatLog.estimated and "estimated (no combat log)" or "combat log"
 end
 
 function CS:Stats()
     local s = self.s
-    local total = s.dmg.player.total + s.dmg.pet.total
+    local dm = self:UseDM() and DMDelta(self) or nil
+    local dmgPlayer, dmgPet, taken = s.dmg.player.total, s.dmg.pet.total, s.taken.total
+    if dm then dmgPlayer, dmgPet, taken = dm.player, dm.pet, dm.taken end
+    local total = dmgPlayer + dmgPet
     local out = {
-        available = self:Available(), elapsed = GetTime() - s.start,
-        dmgTotal = total, dmgPlayer = s.dmg.player.total, dmgPet = s.dmg.pet.total,
-        petShare = total > 0 and s.dmg.pet.total / total or nil,
-        taken = s.taken.total, fights = s.fights, avgFight = s.fights > 0 and s.fightTime / s.fights or nil,
+        available = self:Available(), elapsed = GetTime() - s.start, source = self:Source(),
+        dmgTotal = total, dmgPlayer = dmgPlayer, dmgPet = dmgPet,
+        petShare = total > 0 and dmgPet / total or nil,
+        taken = taken, fights = s.fights, avgFight = s.fights > 0 and s.fightTime / s.fights or nil,
         spells = {}, heals = {}, dots = {}, autos = {}, manaSpent = 0, manaGained = 0, healTotal = 0, overTotal = 0,
     }
+    -- damage-meter amounts replace the per-event totals (which are zero when the client keeps amounts secret)
+    local dmSpell = dm and function(name) local e = dm.spells[name] return e and e.amount or nil end or function() return nil end
+    local dmHeal = dm and function(name) return dm.heals[name] end or function() return nil end
+    local seen = {}
     for _, m in pairs(s.mana) do out.manaSpent = out.manaSpent + m.mana end
     for _, e in pairs(s.energize) do out.manaGained = out.manaGained + e end
     for name, b in pairs(s.bySpell) do
         local m = s.mana[name]
+        local amt = dmSpell(name) or (dm and 0) or b.total
+        seen[name] = true
         out.spells[#out.spells + 1] = {
-            name = name, src = b.src, n = b.n, total = b.total, crit = b.crit, ticks = b.ticks,
-            share = total > 0 and b.total / total or 0,
+            name = name, src = b.src, n = b.n, total = amt, crit = b.crit, ticks = b.ticks,
+            share = total > 0 and amt / total or 0,
             casts = m and m.casts or nil, mana = m and m.mana or nil,
-            perMana = (m and m.mana > 0) and b.total / m.mana or nil,
+            perMana = (m and m.mana > 0) and amt / m.mana or nil,
             misses = s.misses[name] and s.misses[name].n or 0,
         }
     end
+    if dm then   -- spells the meter saw that the feed never attributed (pet abilities, unmatched schools)
+        for name, e in pairs(dm.spells) do
+            if not seen[name] then
+                local m = s.mana[name]
+                out.spells[#out.spells + 1] = { name = name, src = e.pet and "pet" or "player", n = 0, total = e.amount, crit = 0, ticks = 0,
+                    share = total > 0 and e.amount / total or 0, casts = m and m.casts or nil, mana = m and m.mana or nil,
+                    perMana = (m and m.mana > 0) and e.amount / m.mana or nil, misses = 0 }
+            end
+        end
+    end
     table.sort(out.spells, function(a, b) return a.total > b.total end)
+    seen = {}
     for name, h in pairs(s.heal) do
         local m = s.mana[name]
-        out.healTotal, out.overTotal = out.healTotal + h.total, out.overTotal + h.over
+        local amt = dmHeal(name) or (dm and 0) or h.total
+        seen[name] = true
+        out.healTotal, out.overTotal = out.healTotal + amt, out.overTotal + h.over
         out.heals[#out.heals + 1] = {
-            name = name, n = h.n, total = h.total, over = h.over, crit = h.crit,
-            overPct = (h.total + h.over) > 0 and h.over / (h.total + h.over) or 0,
+            name = name, n = h.n, total = amt, over = h.over, crit = h.crit,
+            overPct = (amt + h.over) > 0 and h.over / (amt + h.over) or 0,
             casts = m and m.casts or nil, mana = m and m.mana or nil,
-            perMana = (m and m.mana > 0) and h.total / m.mana or nil,
+            perMana = (m and m.mana > 0) and amt / m.mana or nil,
         }
+    end
+    if dm then
+        for name, amt in pairs(dm.heals) do
+            if not seen[name] then
+                local m = s.mana[name]
+                out.healTotal = out.healTotal + amt
+                out.heals[#out.heals + 1] = { name = name, n = 0, total = amt, over = 0, crit = 0, overPct = 0, casts = m and m.casts or nil, mana = m and m.mana or nil,
+                    perMana = (m and m.mana > 0) and amt / m.mana or nil }
+            end
+        end
     end
     table.sort(out.heals, function(a, b) return a.total > b.total end)
     for name, d in pairs(s.dots) do
@@ -309,9 +389,9 @@ CS.commands = {
         fn = function(self)
             if not self:Available() then Unavailable() return end
             local c = self:Stats()
-            print("combat (%s): %d damage%s, %d taken, %d fights%s", U.FormatDuration(c.elapsed), c.dmgTotal,
+            print("combat (%s): %d damage%s, %d taken, %d fights%s  |cffaaaaaa%s|r", U.FormatDuration(c.elapsed), c.dmgTotal,
                 c.petShare and string.format(" (pet %.0f%%)", c.petShare * 100) or "", c.taken, c.fights,
-                c.avgFight and string.format(" avg %.1fs", c.avgFight) or "")
+                c.avgFight and string.format(" avg %.1fs", c.avgFight) or "", c.source)
             if c.manaSpent > 0 or c.manaGained > 0 then print("  mana spent %d, gained %d, %.1f damage per mana", c.manaSpent, c.manaGained, c.manaSpent > 0 and c.dmgTotal / c.manaSpent or 0) end
             for i = 1, math.min(8, #c.spells) do
                 local sp = c.spells[i]

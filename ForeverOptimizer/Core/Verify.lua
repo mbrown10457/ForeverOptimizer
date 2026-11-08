@@ -66,6 +66,15 @@ function V:Run()
     else
         add("C_CombatLog.IsCombatLogRestricted", nil, "absent")
     end
+    local DMm = FO:GetModule("Core.DamageMeter")
+    if C_DamageMeter and C_DamageMeter.IsDamageMeterAvailable then
+        local okD, avail, why = pcall(C_DamageMeter.IsDamageMeterAvailable)
+        add("C_DamageMeter (built-in damage meter)", okD and avail == true,
+            not okD and "errored" or avail and ("available: damage and healing totals per fight" .. (DMm and DMm:Preferred() and "; the meter and combat stats read it" or ""))
+            or ("unavailable: " .. tostring(why)))
+    else
+        add("C_DamageMeter (built-in damage meter)", false, "absent")
+    end
     if C_GameRules and C_GameRules.GetForeverExperiencePreset then
         local okP, preset = pcall(C_GameRules.GetForeverExperiencePreset)
         local okH, hc = pcall(function() return C_GameRules.IsHardcoreActive and C_GameRules.IsHardcoreActive() end)
