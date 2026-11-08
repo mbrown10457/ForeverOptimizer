@@ -2,6 +2,7 @@
 -- Not a faithful emulator: enough API surface to load every file, run the
 -- lifecycle, and drive the main event paths. Lua 5.1 compat shims included.
 unpack = unpack or table.unpack
+math.atan2 = math.atan2 or function(y, x) return math.atan(y, x) end   -- Lua 5.3+ dropped it; the client (5.1) has it
 function debugstack(level, top, bottom) return debug.traceback("", (level or 1)) end
 local S = { clock = 1000, timers = {}, tickers = {}, out = {}, errors = {} }
 _G.STUB = S
@@ -31,12 +32,18 @@ end }
 
 C_Timer = {
     After = function(delay, fn) S.timers[#S.timers + 1] = { at = S.clock + delay, fn = fn } end,
-    NewTicker = function(interval, fn) S.tickers[#S.tickers + 1] = { interval = interval, fn = fn, next = S.clock + interval } return { Cancel = function() end } end,
+    NewTicker = function(interval, fn)
+        local t = { interval = interval, fn = fn, next = S.clock + interval }
+        S.tickers[#S.tickers + 1] = t
+        return { Cancel = function() for i, x in ipairs(S.tickers) do if x == t then table.remove(S.tickers, i) break end end end }
+    end,
 }
 function S.advance(seconds)
     for i = 1, seconds do
         S.clock = S.clock + 1
-        for _, t in ipairs(S.tickers) do
+        local live = {}
+        for _, t in ipairs(S.tickers) do live[#live + 1] = t end
+        for _, t in ipairs(live) do
             if S.clock >= t.next then t.next = S.clock + t.interval t.fn() end
         end
         local due = {}
@@ -453,4 +460,84 @@ function S.loadAddon(dir)
     end
     return ns, order
 end
+
+-- Blizzard's built-in damage meter (12.x). S.dm.sessions[id] = { duration=, dmg = {sources}, heal = {sources}, taken = {sources} }
+-- source = { guid=, name=, class=, total=, mine=, enemy=, spells = { { id=, total=, creature= }, ... } }
+-- Amounts are secret while S.inCombat, as on the client.
+S.dm = { available = true, reason = "", sessions = {}, resets = 0 }
+local DM_KIND = { [0] = "dmg", [2] = "heal", [7] = "taken" }
+local function dmSecret(v) return S.inCombat and "SECRET" or v end
+local function dmSession(sess, kind)
+    local srcs, total = {}, 0
+    for _, src in ipairs(sess[kind] or {}) do
+        total = total + src.total
+        srcs[#srcs + 1] = { sourceGUID = src.guid, name = src.name, classFilename = src.class or "HUNTER", totalAmount = dmSecret(src.total),
+                            amountPerSecond = src.total / (sess.duration or 1), isLocalPlayer = src.mine == true, sourceDisplayType = src.enemy and 2 or 1 }
+    end
+    return { combatSources = srcs, totalAmount = dmSecret(total), maxAmount = total, durationSeconds = sess.duration }
+end
+local function dmOverall()
+    local o = { duration = 0, dmg = {}, heal = {}, taken = {} }
+    for _, sess in pairs(S.dm.sessions) do
+        o.duration = o.duration + (sess.duration or 0)
+        for _, kind in pairs(DM_KIND) do
+            for _, src in ipairs(sess[kind] or {}) do
+                local m
+                for _, x in ipairs(o[kind]) do if x.guid == src.guid then m = x end end
+                if not m then m = { guid = src.guid, name = src.name, class = src.class, total = 0, mine = src.mine, enemy = src.enemy, spells = {} } o[kind][#o[kind] + 1] = m end
+                m.total = m.total + src.total
+                for _, sp in ipairs(src.spells or {}) do
+                    local e
+                    for _, y in ipairs(m.spells) do if y.id == sp.id then e = y end end
+                    if not e then e = { id = sp.id, total = 0, creature = sp.creature } m.spells[#m.spells + 1] = e end
+                    e.total = e.total + sp.total
+                end
+            end
+        end
+    end
+    return o
+end
+local function dmPick(sessionType, id)
+    if id then return S.dm.sessions[id] end
+    if sessionType == 0 then return dmOverall() end
+    local best
+    for k in pairs(S.dm.sessions) do if not best or k > best then best = k end end
+    return best and S.dm.sessions[best] or nil
+end
+local function dmSource(sess, kind, guid)
+    if not sess then return { combatSpells = {}, totalAmount = 0, maxAmount = 0 } end
+    for _, src in ipairs(sess[kind] or {}) do
+        if src.guid == guid then
+            local spells, total = {}, 0
+            for _, sp in ipairs(src.spells or {}) do
+                total = total + sp.total
+                spells[#spells + 1] = { spellID = sp.id, totalAmount = dmSecret(sp.total), amountPerSecond = 0, creatureName = sp.creature or "", overkillAmount = 0,
+                                        isAvoidable = false, isDeadly = false, combatSpellDetails = { unitName = "", amount = sp.total, isPet = false, isMob = true } }
+            end
+            return { combatSpells = spells, totalAmount = dmSecret(total), maxAmount = total }
+        end
+    end
+    return { combatSpells = {}, totalAmount = 0, maxAmount = 0 }
+end
+local EMPTY_DM = { combatSources = {}, totalAmount = 0, maxAmount = 0 }
+C_DamageMeter = {
+    IsDamageMeterAvailable = function() return S.dm.available, S.dm.reason end,
+    GetAvailableCombatSessions = function()
+        local l = {}
+        for id, sess in pairs(S.dm.sessions) do l[#l + 1] = { sessionID = id, name = "Combat " .. id, durationSeconds = sess.duration } end
+        table.sort(l, function(a, b) return a.sessionID < b.sessionID end)
+        return l
+    end,
+    GetCombatSessionFromID = function(id, t) local sess = S.dm.sessions[id] return sess and dmSession(sess, DM_KIND[t]) or EMPTY_DM end,
+    GetCombatSessionFromType = function(st, t) local sess = dmPick(st) return sess and dmSession(sess, DM_KIND[t]) or EMPTY_DM end,
+    GetCombatSessionSourceFromID = function(id, t, guid) return dmSource(S.dm.sessions[id], DM_KIND[t], guid) end,
+    GetCombatSessionSourceFromType = function(st, t, guid) return dmSource(dmPick(st), DM_KIND[t], guid) end,
+    GetSessionDurationSeconds = function(st) local sess = dmPick(st) return sess and sess.duration end,
+    ResetAllCombatSessions = function() S.dm.sessions = {} S.dm.resets = S.dm.resets + 1 end,
+}
+Enum.DamageMeterType = { DamageDone = 0, Dps = 1, HealingDone = 2, Hps = 3, Absorbs = 4, Interrupts = 5, Dispels = 6, DamageTaken = 7, AvoidableDamageTaken = 8, Deaths = 9, EnemyDamageTaken = 10 }
+Enum.DamageMeterSessionType = { Overall = 0, Current = 1, Expired = 2 }
+Enum.DamageMeterSourceDisplayType = { None = 0, Ally = 1, Enemy = 2 }
+function UnitAffectingCombat(u) return S.inCombat == true end
+
 return S

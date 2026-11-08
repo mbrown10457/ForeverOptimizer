@@ -21,6 +21,8 @@ FO.Dashboard:RegisterTab("Economy", 3, function()
         local AS = FO:GetModule("Economy.AuctionHouseScanner")
         local last = AS and AS.db.scans[#AS.db.scans]
         out[#out + 1] = string.format("AH: %d items priced%s", items, last and (", scan " .. U.FormatDuration(time() - last.t) .. " ago") or ", no scan yet")
+        local deals = FO.Deals and FO.Deals.db.last
+        if deals then out[#out + 1] = string.format("Deals: %d to buy, %d to sell now, %d/%d items with a normal price", #deals.deals, #deals.sell, deals.priced, deals.items) end
         local movers = PH:Movers(nil, 2)
         for _, m in ipairs(movers) do out[#out + 1] = string.format("%s%+.0f%%|r %s %s", m.change >= 0 and "|cff60ff60" or "|cffff6060", m.change, U.Trunc(m.name, 16), U.ShortMoney(m.latest)) end
     end
@@ -32,6 +34,7 @@ end, function()
     return {
         { label = "Scan AH", fn = Cmd("scan") },
         { label = "Autoscan", fn = Cmd("autoscan"), active = AS and AS.db and AS.db.settings.autoScan },
+        { label = "Deals", fn = function() FO.Deals:Toggle() end, active = function() return FO.Deals and FO.Deals:IsOpen() end },
         { label = "Autosell", fn = Cmd("bags autosell"), active = IO and IO.db and IO.db.settings.autoSell },
         { label = "Sell trash", fn = Cmd("bags sell") },
     }

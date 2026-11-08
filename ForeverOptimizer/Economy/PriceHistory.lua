@@ -6,7 +6,8 @@ local print = FO:Printer("Economy")
 -- The market historian. Owns all price data and exposes FO.Prices for Util.
 --
 -- db.names[itemID]  = "name"
--- db.prices[itemID] = { {t, min, qty, n}, ... }        recent raw observations (newest last)
+-- db.prices[itemID] = { {t, min, qty, n, med, p2, mc, s}, ... } recent raw observations (newest last);
+--                      med / p2 / mc (scan median, second-lowest listing, cheapest stack) and s = 1 mark full scans
 -- db.daily[itemID]  = { [yyyymmdd] = { lo, hi, sum, n } } compacted history
 -- db.vendor[itemID] = { price, t, name }               vendor BUY price per unit
 -- db.watch[itemID]  = copper                           alert at or below
@@ -14,7 +15,7 @@ local print = FO:Printer("Economy")
 local PH = FO:NewModule("Economy.PriceHistory", {
     account = "prices",
     defaults = { names = {}, prices = {}, daily = {}, vendor = {}, watch = {}, scans = {},
-                 settings = { maxPoints = 120, rawDays = 3, maxAgeDays = 7, moverPct = 20 } },
+                 settings = { maxPoints = 120, rawDays = 3, maxAgeDays = 7, moverPct = 20, minScans = 5, normalScans = 12 } },
 })
 
 local function Day(t) return tonumber(date("%Y%m%d", t)) end
@@ -33,13 +34,15 @@ FO.Prices = {
     end,
 }
 
-function PH:Observe(itemID, name, minUnit, qty, n, t)
+-- extra (full scans only): { med = scan median unit price, p2 = second-lowest listing, mc = cheapest stack size, scan = true }
+function PH:Observe(itemID, name, minUnit, qty, n, t, extra)
     if not itemID or not minUnit or minUnit <= 0 then return end
     t = t or time()
     if name then self.db.names[itemID] = name end
     local series = self.db.prices[itemID]
     if not series then series = {} self.db.prices[itemID] = series end
     local point = { t = t, min = minUnit, qty = qty or 0, n = n or 0 }
+    if extra then point.med, point.p2, point.mc, point.s = extra.med, extra.p2, extra.mc, extra.scan and 1 or nil end
     local lastp = series[#series]
     if lastp and math.abs(lastp.t - point.t) < 60 then series[#series] = point else table.insert(series, point) end
     while #series > self.db.settings.maxPoints do table.remove(series, 1) end
@@ -58,6 +61,28 @@ function PH:Observe(itemID, name, minUnit, qty, n, t)
 end
 
 function PH:Latest(itemID) local s = self.db.prices[itemID] return s and s[#s] or nil end
+
+-- The normal price: the median of the last few full scans' medians (each scan's
+-- median listing, so one mispriced auction never moves it), with the typical floor
+-- (median of the scans' cheapest listings) as the price a relist would fetch.
+-- Needs settings.minScans scans within maxAgeDays; until then returns nil and the
+-- number of scans seen so far.
+function PH:Normal(itemID)
+    local s = self.db.prices[itemID]
+    if not s then return nil, 0 end
+    local st = self.db.settings
+    local cutoff = time() - st.maxAgeDays * 86400
+    local meds, mins, listings = {}, {}, 0
+    for i = #s, 1, -1 do
+        local pt = s[i]
+        if pt.t < cutoff or #meds >= st.normalScans then break end
+        if pt.s then meds[#meds + 1] = pt.med or pt.min mins[#mins + 1] = pt.min listings = listings + (pt.n or 0) end
+    end
+    if #meds < st.minScans then return nil, #meds end
+    local lo, hi = math.huge, 0
+    for _, m in ipairs(mins) do lo = math.min(lo, m) hi = math.max(hi, m) end
+    return { normal = U.Median(meds), floor = U.Median(mins), scans = #meds, lo = lo, hi = hi, listings = listings / #meds }, #meds
+end
 
 -- Average of daily averages over N days, plus lo/hi and day count
 function PH:Window(itemID, days)
@@ -187,6 +212,9 @@ PH.commands = {
         if not latest then print("%s: no AH observations", name) else
             print("%s (%d): %s  (%d auctions, %d qty, %s ago)", name, itemID, U.FormatMoney(latest.min), latest.n, latest.qty, U.FormatDuration(time() - latest.t))
         end
+        local nm, scans = self:Normal(itemID)
+        if nm then print("  normal %s (floor %s, %d scans, %.0f listings per scan)", U.FormatMoney(nm.normal), U.FormatMoney(nm.floor), nm.scans, nm.listings)
+        else print("  normal price after %d scans (%d so far)", self.db.settings.minScans, scans) end
         for _, days in ipairs({ 7, 30 }) do
             local w = self:Window(itemID, days)
             if w then print("  %2dd: lo %s  avg %s  hi %s  (%d days, %d samples)", days, U.FormatMoney(w.lo), U.FormatMoney(w.avg), U.FormatMoney(w.hi), w.days, w.samples) end

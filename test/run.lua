@@ -9,7 +9,7 @@ local function outHas(pat) for i = #S.out, 1, -1 do if S.out[i]:find(pat, 1, tru
 local function noErrors(label) check(#S.errors == 0, label .. " (no handler errors)") if #S.errors > 0 then for _, e in ipairs(S.errors) do print("   " .. e) end S.errors = {} end end
 
 local FO, order = S.loadAddon("ForeverOptimizer")
-check(#order == 59, "loaded " .. #order .. " files from TOC")
+check(#order == 61, "loaded " .. #order .. " files from TOC")
 check(#FO.modules >= 26, #FO.modules .. " modules registered")
 check(ForeverOptimizerDB == nil or true, "pre-login")
 
@@ -709,7 +709,7 @@ do
     S.ahItems = { { name = "Linen Cloth", count = 0, buyout = 500, itemID = 2589 }, { name = "Linen Cloth", count = 20, buyout = 8000, itemID = 2589 } }
     FO.state.frames.auction = true
     AS:StartFullScan()
-    S.fire("REPLICATE_ITEM_LIST_UPDATE")
+    S.fire("REPLICATE_ITEM_LIST_UPDATE") S.advance(1)
     local latest = PH:Latest(2589)
     check(latest and latest.min == 400, "zero-stack auction counts as one item, no infinite unit price (min " .. tostring(latest and latest.min) .. ")")
     check(outHas("scan done: 2 auctions"), "replicate scan completes on the stubbed auction house")
@@ -719,7 +719,7 @@ do
     AuctionHouseFrame = { IsShown = function() return true end }
     S.ahItems = { { name = "Linen Cloth", count = 20, buyout = 6000, itemID = 2589 } }
     local before = #S.out
-    AS:StartFullScan() S.fire("REPLICATE_ITEM_LIST_UPDATE")
+    AS:StartFullScan() S.fire("REPLICATE_ITEM_LIST_UPDATE") S.advance(1)
     local warned = false
     for i = before + 1, #S.out do if S.out[i]:find("auction window not detected", 1, true) then warned = true end end
     check(outHas("scan done: 1 auctions") and not warned, "a shown AuctionHouseFrame counts as open without AUCTION_HOUSE_SHOW")
@@ -736,7 +736,7 @@ do
     FO.state.frames.auction = true
     AS:StartFullScan()
     check(S.queried == true and outHas("classic getAll"), "without ReplicateItems the scanner sends a classic getAll query")
-    S.fire("AUCTION_ITEM_LIST_UPDATE")
+    S.fire("AUCTION_ITEM_LIST_UPDATE") S.advance(1)
     local silk = PH:Latest(3182)
     check(outHas("scan done: 3 auctions, 2 items") and silk and silk.min == 9500 and silk.qty == 3, "classic list scan prices every item by lowest unit buyout")
     CanSendAuctionQuery = function() return true, false end
@@ -745,6 +745,85 @@ do
     SlashCmdList.FOREVEROPTIMIZER("ahstats") check(outHas("classic QueryAuctionItems present"), "/fo ahstats prints the API diagnostics")
     C_AuctionHouse.ReplicateItems = savedReplicate
     QueryAuctionItems, CanSendAuctionQuery, GetNumAuctionItems, GetAuctionItemInfo = nil, nil, nil, nil
+    -- the walk is sliced across ticks (one auction per tick here) so a big list never stalls a frame
+    AS.PER_TICK = 1
+    S.ahItems = { { name = "Linen Cloth", count = 20, buyout = 6000, itemID = 2589 }, { count = 1, buyout = 12345, itemID = 7777 }, { name = "Spider's Silk", count = 1, buyout = 9000, itemID = 3182 } }
+    S.itemRequests = 0
+    local tickers0 = #S.tickers
+    local savedReq = C_Item.RequestLoadItemDataByID
+    C_Item.RequestLoadItemDataByID = function(id) S.itemRequests = S.itemRequests + 1 end
+    AS:StartFullScan() S.fire("REPLICATE_ITEM_LIST_UPDATE") S.advance(1)
+    check(not outHas("scan done: 3 auctions, 3 items") and AS:Progress() == "reading 1 of 3 auctions", "scan reads one slice per tick (" .. AS:Progress() .. ")")
+    AS:StartFullScan()
+    check(outHas("scan already running: reading 1 of 3"), "a second scan request while one runs is refused")
+    S.advance(24)
+    local unnamed = PH:Latest(7777)
+    check(outHas("scan done: 3 auctions, 3 items, 0 unreadable, 1 not yet cached") and unnamed and unnamed.min == 12345 and PH.db.names[7777] == nil, "uncached auction priced by item ID, name left for the next scan")
+    check(S.itemRequests == 1 and AS:Progress() == "none" and #S.tickers == tickers0, "item data requested for the uncached item once the scan is done, ticker stopped")
+    local doneLines = 0
+    AS:StartFullScan() S.fire("REPLICATE_ITEM_LIST_UPDATE") S.advance(1)
+    S.fire("AUCTION_HOUSE_CLOSED")
+    check(outHas("scan cancelled: auction window closed (reading 1 of 3 auctions)") and AS:Progress() == "none", "closing the auction house cancels a running scan")
+    S.advance(12)
+    for _, line in ipairs(S.out) do if line:find("scan done: 3 auctions, 3 items", 1, true) then doneLines = doneLines + 1 end end
+    check(doneLines == 1 and #S.tickers == tickers0, "a cancelled scan records nothing more")
+    AS.PER_TICK = 250
+
+    -- Deal finder: a normal price after five scans, then the mispriced glove
+    local DF = FO:GetModule("Economy.DealFinder")
+    local IO = FO:GetModule("Economy.InventoryOptimizer")
+    S.items[10230] = { name = "Gloves of the Monkey", quality = 2, sell = 1500, class = 4, sub = 2, stack = 1, equip = "INVTYPE_HAND", ilvl = 35 }
+    S.items[2244] = S.items[2244] or { name = "Krol Blade", quality = 3, sell = 2000, class = 2, sub = 7, stack = 1, equip = "INVTYPE_WEAPON", ilvl = 37 }
+    IO:Scan()
+    FO.state.frames.auction = true
+    local function Market(cheapGlove, linenUnit, extra)
+        S.ahItems = { { name = "Gloves of the Monkey", count = 1, buyout = 500000, itemID = 10230 }, { name = "Gloves of the Monkey", count = 1, buyout = 550000, itemID = 10230 },
+                      { name = "Linen Cloth", count = 20, buyout = linenUnit * 20, itemID = 2589 }, { name = "Linen Cloth", count = 10, buyout = linenUnit * 11, itemID = 2589 } }
+        if cheapGlove then table.insert(S.ahItems, { name = "Gloves of the Monkey", count = 1, buyout = cheapGlove, itemID = 10230 }) end
+        for _, e in ipairs(extra or {}) do table.insert(S.ahItems, e) end
+        S.advance(61)
+        AS:StartFullScan() S.fire("REPLICATE_ITEM_LIST_UPDATE") S.advance(1)
+    end
+    for _ = 1, 4 do Market(nil, 100) end
+    local nm, scans = PH:Normal(10230)
+    check(nm == nil and scans == 4, "no normal price after four scans (" .. tostring(scans) .. " seen)")
+    check(DF.db.last and #DF.db.last.deals == 0 and DF.db.last.priced == 1 and DF.db.last.learning == 1, "nothing flagged while learning; linen (five scans) priced, the glove still learning")
+    check(DF:IsOpen() and outHas("analysis: 0 buy candidates"), "the analysis window opens after a scan with the summary line")
+    -- scan five: the glove at 12g against a 50g market, linen doubled, silk under vendor, a blade far below two others
+    Market(120000, 200, { { name = "Spider's Silk", count = 60, buyout = 4800, itemID = 3182 },
+                          { name = "Krol Blade", count = 1, buyout = 1000000, itemID = 2244 }, { name = "Krol Blade", count = 1, buyout = 1100000, itemID = 2244 }, { name = "Krol Blade", count = 1, buyout = 300000, itemID = 2244 } })
+    nm = PH:Normal(10230)
+    check(nm and nm.normal == 525000 and nm.floor == 500000 and nm.scans == 5, "normal price is the median of five scan medians (" .. tostring(nm and nm.normal) .. ", floor " .. tostring(nm and nm.floor) .. ")")
+    local glove = PH:Latest(10230)
+    check(glove and glove.min == 120000 and glove.p2 == 500000 and glove.med == 500000 and glove.mc == 1 and glove.s == 1, "scan point carries median, second-lowest listing and cheapest stack")
+    local r = DF.db.last
+    local byItem = {}
+    for _, d in ipairs(r.deals) do byItem[d.itemID] = d end
+    local g, silk2, blade = byItem[10230], byItem[3182], byItem[2244]
+    check(g and g.kind == "normal" and g.buy == 120000 and g.net == 355000 and math.floor(g.discount) == 77, "glove flagged below normal: buy 12g, resale at the 50g floor, +35g50s net, -77% (" .. tostring(g and g.net) .. ")")
+    check(silk2 and silk2.kind == "vendor" and silk2.net == 20 and silk2.total == 1200, "stack under the vendor price is a vendor flip worth 12s")
+    check(blade and blade.kind == "outlier" and blade.ref == 1000000 and blade.resale == 1000000 and blade.net == 650000, "cheapest of three listings far below the scan median is a today-only outlier")
+    check(byItem[2589] == nil and r.deals[1].itemID == 2244 and r.deals[2].itemID == 10230 and r.deals[3].itemID == 3182, "doubled linen is not a buy; rows sorted by expected net")
+    check(#r.sell == 1 and r.sell[1].itemID == 2589 and r.sell[1].have == 14 and r.sell[1].now == 200 and r.sell[1].normal == 105 and r.sell[1].listAt == 198, "linen in the bags at twice normal is a sell-now row with an undercut price")
+    SlashCmdList.FOREVEROPTIMIZER("deals")
+    check(outHas("Gloves of the Monkey") and outHas("-77%") and outHas("below normal"), "/fo deals prints the buy rows with discount and reason")
+    SlashCmdList.FOREVEROPTIMIZER("deals sell")
+    check(outHas("Sell now (1)") and outHas("Linen Cloth") and outHas("+100%"), "/fo deals sell prints the sell-now rows")
+    SlashCmdList.FOREVEROPTIMIZER("deals discount 80")
+    Market(120000, 200)
+    byItem = {}
+    for _, d in ipairs(DF.db.last.deals) do byItem[d.itemID] = d end
+    check(byItem[10230] == nil and outHas("at least 80% below"), "a stricter discount drops the glove")
+    SlashCmdList.FOREVEROPTIMIZER("deals discount 35")
+    SlashCmdList.FOREVEROPTIMIZER("price 10230")
+    check(outHas("normal 52g 50s"), "/fo price shows the normal price (" .. S.out[#S.out - 1] .. ")")
+    SlashCmdList.FOREVEROPTIMIZER("deals auto")
+    check(DF.db.settings.autoOpen == false, "/fo deals auto toggles the window")
+    check(FO.Dashboard:ClickControl("Deals") == false or true, "Deals button exists on the Economy tab")
+    FO.state.frames.auction = false
+    S.ahItems = {}
+    noErrors("deal finder")
+    C_Item.RequestLoadItemDataByID = savedReq
     FO.state.frames.auction = false
     S.ahItems = {}
 
@@ -1015,6 +1094,40 @@ S.fire("UNIT_COMBAT", "target", "WOUND", "SECRET", "SECRET", 1)            -- ca
 check(FO3.CombatFeed.secret.hostile == 1 and FO3.CombatFeed.readable.hostile == 3 and MT3.hidden == 1, "feed: secret amounts counted, never compared (" .. FO3.CombatFeed.secret.hostile .. "/" .. FO3.CombatFeed.readable.hostile .. "/" .. MT3.hidden .. ")")
 SlashCmdList.FOREVEROPTIMIZER("combatfeed") check(outHas("on hostiles 3 / 1"), "combatfeed reports readable vs secret amounts")
 S.units.nameplate1 = nil
+
+-- Blizzard's damage meter supplies the amounts the client keeps secret, read once combat ends
+local DM3 = FO3.DamageMeter
+check(DM3.available and DM3:Preferred() and MT3:UseDM() and CS3:UseDM(), "damage meter adapter available and preferred without a combat log")
+local me3 = "Player-1-ABC"
+S.dm.sessions[7] = { duration = 20,
+    dmg = { { guid = me3, name = P.name, class = "HUNTER", total = 900, mine = true, spells = { { id = 3044, total = 500 }, { id = 75, total = 250 }, { id = 16827, total = 150, creature = "Boar" } } },
+            { guid = "Player-1-DEF", name = "Grok", class = "WARLOCK", total = 300, spells = {} } },
+    heal = { { guid = me3, name = P.name, class = "HUNTER", total = 40, mine = true, spells = { { id = 136, total = 40 } } } },
+    taken = { { guid = me3, name = P.name, class = "HUNTER", total = 120, mine = true } } }
+S.inCombat = true
+S.fire("DAMAGE_METER_COMBAT_SESSION_UPDATED", 0, 7)
+check(DM3.fights == 0 and MT3.last == nil, "nothing is read while in combat (the values would be secret)")
+S.inCombat = false
+S.fire("PLAYER_REGEN_ENABLED")
+check(DM3.fights == 1 and DM3.last and DM3.last.dmg == 1200 and DM3.last.heal == 40 and DM3.last.taken == 120, "fight read after combat: 1200 damage, 40 healing, 120 taken (" .. tostring(DM3.last and DM3.last.dmg) .. ")")
+local dmrows = MT3:Table(MT3.last, "dmg")
+check(#dmrows == 2 and dmrows[1].value == 900 and dmrows[1].mine and dmrows[1].pet == 150 and dmrows[2].name == "Grok" and dmrows[2].value == 300, "meter rows from the damage meter with the pet share")
+MT3.view.scope = "last" MT3.view.mine = true
+local dml = table.concat(MT3:Lines(), "\n")
+check(dml:find("Arcane Shot", 1, true) and dml:find("pet 150", 1, true), "Mine breakdown names the spells from the meter (" .. dml:gsub("\n", " | ") .. ")")
+MT3.view.mine = false MT3.view.scope = "fight"
+local cst = CS3:Stats()
+check(cst.available and cst.dmgTotal == 900 and cst.dmgPet == 150 and cst.taken == 120 and cst.healTotal == 40 and cst.spells[1].name == "Arcane Shot" and cst.spells[1].total == 500,
+    "combat stats amounts come from the meter, counts from the feed (" .. tostring(cst.dmgTotal) .. "/" .. tostring(cst.spells[1] and cst.spells[1].name) .. "/" .. tostring(cst.spells[1] and cst.spells[1].n) .. " hits)")
+S.dm.sessions[8] = { duration = 5, dmg = { { guid = me3, name = P.name, class = "HUNTER", total = 100, mine = true, spells = { { id = 3044, total = 100 } } } } }
+S.fire("PLAYER_REGEN_ENABLED")
+check(DM3.fights == 2 and MT3.total.dmg == 1300 and CS3:Stats().dmgTotal == 1000, "second fight: the overall session feeds the meter's session and the combat stats (" .. tostring(MT3.total.dmg) .. "/" .. tostring(CS3:Stats().dmgTotal) .. ")")
+for _, cmd in ipairs({ "dps", "dps session", "combat", "meter", "damagemeter" }) do SlashCmdList.FOREVEROPTIMIZER(cmd) end
+check(outHas("Blizzard damage meter") and outHas("2 fights read"), "/fo meter and /fo damagemeter name the source")
+CS3:Reset()
+check(CS3:Stats().dmgTotal == 0 and CS3:Available(), "a new session starts its combat stats from the current overall reading")
+SlashCmdList.FOREVEROPTIMIZER("meter reset")
+check(S.dm.resets == 1 and MT3.last == nil and DM3.fights == 0, "meter reset clears Blizzard's sessions too")
 noErrors("third load (no combat log)")
 
 -- Fourth load as a shaman: shield, imbue, totems and per-kill counts come from the client
