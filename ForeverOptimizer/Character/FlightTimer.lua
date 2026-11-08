@@ -31,6 +31,14 @@ local function Place()
     return best or "?"
 end
 
+-- Node names carry the zone ("Camp Taurajo, The Barrens"); keep the place
+local function Short(name)
+    name = U.Str(name)
+    if not name then return nil end
+    return name:match("^(.-),%s") or name
+end
+FT.Short = Short
+
 -- Read the flight master's node list: slot -> name, and the node you stand at
 function FT:ReadNodes()
     local TM = C_TaxiMap
@@ -42,7 +50,7 @@ function FT:ReadNodes()
     local cur = Enum and Enum.FlightPathState and Enum.FlightPathState.Current or 0
     nodes, current = {}, nil
     for _, n in ipairs(list) do
-        local slot, name = U.Num(n.slotIndex), U.Str(n.name)
+        local slot, name = U.Num(n.slotIndex), Short(n.name)
         if slot and name then
             nodes[slot] = name
             if U.Num(n.state) == cur then current = name end
@@ -83,7 +91,7 @@ local function Text(now)
     local f = FT.flight
     if not f then return "" end
     local rem = Remaining(now)
-    local route = string.format("%s -> %s", U.Trunc(f.from, 18), U.Trunc(f.to, 18))
+    local route = string.format("%s -> %s", U.Trunc(f.from, 20), U.Trunc(f.to, 20))
     if not rem then return string.format("%s  %s (timing it)", route, U.FormatDuration(now - f.start)) end
     if rem <= -10 then return string.format("%s  landing any moment (%s over)", route, U.FormatDuration(-rem)) end
     if rem <= 0 then return route .. "  landing" end
@@ -91,10 +99,24 @@ local function Text(now)
 end
 FT.Text = Text
 
-local function Draw()
-    if not frame then return end
+local function OnTaxi() return UnitOnTaxi and UnitOnTaxi("player") == true end
+
+-- Runs four times a second during a flight: lands when the taxi flag has been
+-- clear for two reads (PLAYER_CONTROL_GAINED is not relied on), then draws the bar.
+local function Tick()
     local now = GetTime()
     local f = FT.flight
+    if f then
+        if OnTaxi() then f.offSince = nil
+        else
+            f.offSince = f.offSince or now
+            if now - f.offSince >= 0.4 then FT:Land() f = nil end
+        end
+    end
+    if not frame then
+        if not f and ticker then ticker:Cancel() ticker = nil end
+        return
+    end
     if not f then
         if FT.landedAt and now - FT.landedAt < LINGER then return end
         frame:Hide()
@@ -164,15 +186,11 @@ local function Build()
 end
 
 local function ShowBar()
-    if not FT.db.settings.bar then return end
-    Build()
-    frame:Show()
+    if FT.db.settings.bar then Build() frame:Show() end
     if ticker then ticker:Cancel() end
-    ticker = C_Timer.NewTicker(0.25, Draw)
-    Draw()
+    ticker = C_Timer.NewTicker(0.25, Tick)
+    Tick()
 end
-
-local function OnTaxi() return UnitOnTaxi and UnitOnTaxi("player") == true end
 
 function FT:Start(from, to)
     if self.flight then return end
@@ -194,7 +212,7 @@ function FT:Land()
     local seconds = now - f.start
     self.flight = nil
     self.landedAt = now
-    if f.to == "?" then f.to = Place() end
+    if f.to == "?" then f.to = Short(Place()) end
     if seconds >= 5 then
         local key = Key(f.from, f.to)
         local r = self.db.routes[key]
@@ -205,6 +223,7 @@ function FT:Land()
     end
     FO:Fire("FO_FLIGHT", f.from, f.to, seconds)
     if frame and frame:IsShown() then textFS:SetText(string.format("landed at %s (%s)", f.to, U.FormatDuration(seconds))) bar:SetValue(1) bar:SetStatusBarColor(0.3, 1, 0.3) end
+    C_Timer.After(LINGER + 0.5, function() if not FT.flight and frame then frame:Hide() end end)
 end
 
 local function CheckStart()
@@ -238,7 +257,11 @@ FT.events = {
     TAXIMAP_OPENED = function(self) self:ReadNodes() end,
     TAXI_NODE_STATUS_CHANGED = function(self) if FO.state.frames.taxi then self:ReadNodes() end end,
     PLAYER_CONTROL_LOST = function() C_Timer.After(0.3, CheckStart) end,
-    PLAYER_CONTROL_GAINED = function(self) if self.flight and not OnTaxi() then self:Land() end end,
+    PLAYER_CONTROL_GAINED = function(self)
+        if not self.flight then return end
+        if not OnTaxi() then self:Land() return end
+        for _, delay in ipairs({ 1, 3 }) do C_Timer.After(delay, function() if FT.flight and not OnTaxi() then FT:Land() end end) end
+    end,
     PLAYER_ENTERING_WORLD = function() C_Timer.After(1, CheckStart) end,
 }
 
@@ -275,3 +298,5 @@ FT.commands = {
         else print("usage: /fo flight [bar on|off | lock | scale <n> | width <n> | warn <s> | forget]") end
     end },
 }
+
+function FT:BarShown() return frame ~= nil and frame:IsShown() end

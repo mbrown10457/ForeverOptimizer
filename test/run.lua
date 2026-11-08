@@ -867,6 +867,23 @@ do
     check(FT.flight and FT.flight.to == "?", "a flight found at login runs with an unknown destination")
     S.onTaxi = false S.fire("PLAYER_CONTROL_GAINED")
     check(FT.flight == nil, "and lands normally")
+    -- the live client landed without a usable PLAYER_CONTROL_GAINED: the ticker polls the taxi flag itself
+    S.taxiNodes = { { slotIndex = 1, name = "The Crossroads, The Barrens", state = 0 }, { slotIndex = 2, name = "Camp Taurajo, The Barrens", state = 1 } }
+    S.fire("TAXIMAP_OPENED") TakeTaxiNode(2) S.onTaxi = true S.fire("PLAYER_CONTROL_LOST") S.advance(1)
+    check(FT.flight and FT.flight.from == "The Crossroads" and FT.flight.to == "Camp Taurajo", "zone suffix stripped from node names (" .. tostring(FT.flight and FT.flight.from) .. ")")
+    S.advance(120)
+    S.onTaxi = false
+    S.advance(2)
+    check(FT.flight == nil and FT.db.routes["The Crossroads|Camp Taurajo"] and FT.db.routes["The Crossroads|Camp Taurajo"].n == 1, "landing detected by polling when no control event arrives")
+    S.advance(8)
+    check(not FT:BarShown(), "bar hidden after the linger")
+    -- the event arrives while the flag is still set; the flag clears a second later
+    S.fire("TAXIMAP_OPENED") TakeTaxiNode(2) S.onTaxi = true S.fire("PLAYER_CONTROL_LOST") S.advance(1)
+    S.advance(100)
+    S.fire("PLAYER_CONTROL_GAINED")
+    check(FT.flight ~= nil, "control back while still flagged on taxi does not land yet")
+    S.onTaxi = false S.advance(2)
+    check(FT.flight == nil and FT.db.routes["The Crossroads|Camp Taurajo"].n == 2, "lands once the flag clears")
     S.taxiNodes = {}
     noErrors("flight timer")
     C_Item.RequestLoadItemDataByID = savedReq
