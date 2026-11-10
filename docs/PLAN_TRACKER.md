@@ -135,6 +135,7 @@ All of these are probed by `/fo verify` and the result is saved to `account.veri
 | 4 Recommendations | done at first-draft quality (`recommend`, `estimate`, `objective`) |
 | 5 Class modules | partial (see class table); Priest ships but only activates on a Priest |
 | 6 Dashboard and export | done: five tabs, `scripts/fo_sqlite.py`, `scripts/package.sh` |
+| 7 Leveling guide | live route shipped (v0.20.0); the eight-item checklist that follows is in [Leveling_Roadmap.md](Leveling_Roadmap.md) |
 
 ## Added after the plan (2026-10-31)
 
