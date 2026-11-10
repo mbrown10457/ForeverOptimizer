@@ -23,21 +23,25 @@ local print = FO:Printer("Quest")
 --               on offer for your level, nearer maps counting for more; a
 --               flight counts when it beats walking (Fly step first); when
 --               your hearth is not there, set it at the zone's inn on arrival
+--   leaving early  when another zone pays half again what is left here per
+--               minute after the travel, a Leave step says so first and the
+--               zone's steps follow it; what remains here stays listed
 --
 -- The plan is rebuilt on every quest log change, map change and /fo guide sync.
 -- Without QuestieDB it still routes the quest log; pickups and zones need it.
 -- ===========================================================================
 local LP = FO:NewModule("Quest.LevelPlanner", {
     account = "planner",
-    defaults = { settings = { maxPickups = 12, minShare = 0.1, parkMinutes = 10, zoneBelow = 5, zoneAbove = 3 }, chars = {} },
+    defaults = { settings = { maxPickups = 12, minShare = 0.1, parkMinutes = 10, zoneBelow = 5, zoneAbove = 3, leaveMargin = 1.5 }, chars = {} },
 })
 FO.Planner = LP
-LP.plan = nil          -- { steps, mapID, at, cands, loop, offMap, dry, zone, xp, total }
+LP.plan = nil          -- { steps, mapID, at, cands, loop, offMap, dry, zone, leave, xp, total }
 LP.parked = {}         -- step key -> GetTime() when skipped
 LP.skipOrder = {}      -- keys in the order they were skipped (for Back)
 LP.zoneCache = nil
 LP.chains = nil        -- { band, by = { [qid] = { quest ids it gates } }, byQuest = { [qid] = follow-ups } }
 LP.hearthShown = nil   -- { mapID, bind } the hearth step last planned, so HEARTHSTONE_BOUND knows what it answered
+LP.leaveMemo = nil     -- { mapID, dest, at } the last leave step shown by the full margin, for the hysteresis
 
 local RUN = 7 * 60     -- yards per minute on foot
 
@@ -567,9 +571,10 @@ end
 -- ---------------------------------------------------------------------------
 -- Steps
 -- ---------------------------------------------------------------------------
--- step = { kind = "pickup"|"do"|"turnin"|"away"|"fly"|"zone"|"train"|"hearth", key, mapID, x, y, short, label (with verb), leg,
+-- step = { kind = "pickup"|"do"|"turnin"|"away"|"fly"|"zone"|"train"|"hearth"|"leave", key, mapID, x, y, short, label (with verb), leg,
 --          quests = { [qid] = title }, note, xp, stop (router stop, on-map kinds),
---          chain = { { id, name, xp, giver, same }, ... } and chainXP on a turn-in that unlocks follow-ups here }
+--          chain = { { id, name, xp, giver, same }, ... } and chainXP on a turn-in that unlocks follow-ups here,
+--          with = the leave step's key on the travel steps that go with it (Skip and Back move them together) }
 local function SortedKeys(t) local k = {} for key in pairs(t or {}) do k[#k + 1] = tostring(key) end table.sort(k) return k end
 
 local function StopKey(st)
@@ -577,7 +582,7 @@ local function StopKey(st)
     return st.kind .. ":" .. table.concat(SortedKeys(st.quests), ",")
 end
 
-local VERB = { pickup = "Pick up", ["do"] = "Do", turnin = "Turn in", away = "Pick up", fly = "Fly to", zone = "Go to", train = "Train", hearth = "Set hearth" }
+local VERB = { pickup = "Pick up", ["do"] = "Do", turnin = "Turn in", away = "Pick up", fly = "Fly to", zone = "Go to", train = "Train", hearth = "Set hearth", leave = "Leave for" }
 
 function LP:StepFromStop(st)
     local step = { kind = st.kind == "objective" and "do" or st.kind, key = StopKey(st), mapID = st.mapID, x = st.x, y = st.y,
@@ -593,6 +598,91 @@ function LP:StepFromStop(st)
         self:AddChain(step)
     end
     return step
+end
+
+-- The steps that take you to a zone: the flight master first when the flight beats walking, then the
+-- zone step pointing at the giver on arrival. Appended to `into`.
+function LP:ZoneSteps(zone, mapID, px, py, level, into)
+    if zone.via == "flight" then
+        local fm, fl = zone.fm, zone.flight
+        into[#into + 1] = { kind = "fly", key = "fly:" .. zone.mapID, mapID = mapID, x = fm.x, y = fm.y, npc = fm.name, npcID = fm.id, quests = {},
+                            short = zone.name .. " from " .. fm.name, label = "Fly to " .. zone.name, dest = zone.name, zone = zone, leg = Yards(mapID, px, py, fm.x, fm.y),
+                            note = string.format("flight ~%.0f min (%s), then ~%.0f min on foot", fl.seconds / 60, fl.learned and "learned" or "estimated", fl.after) }
+    end
+    into[#into + 1] = { kind = "zone", key = "zone:" .. zone.mapID, mapID = zone.mapID, x = zone.x, y = zone.y, quests = {},
+                        short = zone.name, label = "Go to " .. zone.name, xp = zone.xp, zone = zone,
+                        note = string.format("%d quests for level %d, ~%.0f xp; nearest giver %s%s", zone.n, level, zone.xp, zone.giver or "?",
+                                             zone.yards and string.format(", %.0f yd", zone.yards) or "") }
+end
+
+-- ---------------------------------------------------------------------------
+-- Leaving early: what is left here against the best other zone
+-- ---------------------------------------------------------------------------
+-- Here pays its turn-in steps on this map (the log's rewards and their chains, chosen pickups counted once,
+-- as their value) over the loop's yards at the running pace, the chosen pickups' minutes and the time
+-- QuestEfficiency has measured for the log's open kill and drop objectives; a minute at least. The other
+-- zone pays its xp on offer over the travel there and its quests at the median minutes of this map's
+-- candidates (six when there are none). The Leave step needs the zone to pay leaveMargin times what
+-- here does (/fo guide leave, off never suggests) and three quests at least. Once shown by the full
+-- margin it stays for five minutes while the zone still pays more than here, so the suggestion does not
+-- flap between replans.
+local LEAVE_QUESTS = 3
+local LEAVE_HOLD = 300
+local QUEST_MINUTES = 6
+
+-- Returns xp per minute and { xp, minutes, walk, pickups, kills } (minutes by part)
+function LP:HereRate(mapID, steps, cands, chosen, total)
+    local xp, walk, pickups, kills = 0, total / RUN, 0, 0
+    for _, st in ipairs(steps) do
+        if st.kind == "turnin" and st.mapID == mapID then
+            for qid in pairs(st.quests) do if not chosen[qid] then xp = xp + (self:RewardXP(qid) or 0) end end
+            xp = xp + (st.chainXP or 0)
+        end
+    end
+    for _, c in ipairs(cands) do if chosen[c.id] then xp = xp + c.value pickups = pickups + c.minutes end end
+    local QE = FO:GetModule("Quest.QuestEfficiency")
+    for _, est in ipairs(QE and QE.ActiveEstimates and QE:ActiveEstimates() or {}) do
+        if est.expTime then kills = kills + est.expTime / 60 end
+    end
+    local minutes = math.max(1, walk + pickups + kills)
+    return xp / minutes, { xp = xp, minutes = minutes, walk = walk, pickups = pickups, kills = kills }
+end
+
+-- Returns xp per minute after travel and { xp, minutes, travel, per (minutes a quest is assumed to take) }
+function LP:ThereRate(zone, cands)
+    local mins = {}
+    for _, c in ipairs(cands) do mins[#mins + 1] = c.minutes end
+    local per = U.Median(mins) or QUEST_MINUTES
+    local travel = zone.minutes or 30
+    local minutes = math.max(1, travel + zone.n * per)
+    return zone.xp / minutes, { xp = zone.xp, minutes = minutes, travel = travel, per = per }
+end
+
+-- The Leave step and the zone it goes to when the best other zone beats what is left here, else nil.
+-- Also returns the comparison for plan.leave: { here, there, ratio, margin, held, zone, hereBy, thereBy }.
+function LP:LeaveEarly(mapID, px, py, steps, cands, chosen, total)
+    local margin = self.db.settings.leaveMargin
+    if not margin or margin <= 0 then self.leaveMemo = nil return nil end
+    local zone = self:NextZone()
+    if not (zone and zone.n >= LEAVE_QUESTS and zone.xp > 0) then return nil end
+    local here, hereBy = self:HereRate(mapID, steps, cands, chosen, total)
+    if here <= 0 then return nil end   -- nothing here can be valued, so nothing to compare
+    local there, thereBy = self:ThereRate(zone, cands)
+    local ratio = there / here
+    local memo = self.leaveMemo
+    local held = memo and memo.mapID == mapID and memo.dest == zone.mapID and GetTime() - memo.at < LEAVE_HOLD
+    if ratio >= margin then self.leaveMemo = { mapID = mapID, dest = zone.mapID, at = GetTime() }
+    elseif not (held and ratio >= 1) then return nil end
+    local away = zone.minutes and string.format("%.0f min away %s", zone.minutes, zone.via == "flight" and "by flight" or "on foot") or "far away"
+    local st = { kind = "leave", key = "leave:" .. zone.mapID, quests = {}, zone = zone, short = zone.name, label = "Nothing here beats " .. zone.name,
+                 note = string.format("~%.0f xp on offer, %s; here pays ~%.0f xp/min, there ~%.0f", zone.xp, away, here, there) }
+    if zone.via == "flight" then
+        st.mapID, st.x, st.y, st.npc = mapID, zone.fm.x, zone.fm.y, zone.fm.name
+        st.leg = Yards(mapID, px, py, st.x, st.y)
+    else
+        st.mapID, st.x, st.y, st.npc, st.leg = zone.mapID, zone.x, zone.y, zone.giver, zone.yards
+    end
+    return st, zone, { here = here, there = there, ratio = ratio, margin = margin, held = ratio < margin, zone = zone, hereBy = hereBy, thereBy = thereBy }
 end
 
 -- Build the plan. Returns the plan, or nil and a reason.
@@ -663,9 +753,10 @@ function LP:Plan()
         self:AddChain(st)
     end
 
-    -- 5. nothing left here: quests that lead away, then the next zone
+    -- 5. nothing left here: quests that lead away, then the next zone. Something left, but another zone
+    --    pays better per minute after the travel: say so first, the zone's steps with it, the rest after
     local dry = (not loop or #loop.stops == 0) and n == 0
-    local zone
+    local zone, leave, front = nil, nil, {}
     if dry and hasDB then
         table.sort(leaving, function(a, b) return a.dist < b.dist end)
         for _, c in ipairs(leaving) do
@@ -673,18 +764,13 @@ function LP:Plan()
                                   short = c.name .. " from " .. (c.giver or "?"), label = "Pick up " .. c.name, xp = c.xp, note = "leads to " .. c.elsewhere, leg = c.dist }
         end
         zone = self:NextZone()
-        if zone and zone.via == "flight" then
-            -- the flight beats walking: the flight master first, the zone step points at the giver on arrival
-            local fm, fl = zone.fm, zone.flight
-            steps[#steps + 1] = { kind = "fly", key = "fly:" .. zone.mapID, mapID = mapID, x = fm.x, y = fm.y, npc = fm.name, npcID = fm.id, quests = {},
-                                  short = zone.name .. " from " .. fm.name, label = "Fly to " .. zone.name, dest = zone.name, zone = zone, leg = Yards(mapID, px, py, fm.x, fm.y),
-                                  note = string.format("flight ~%.0f min (%s), then ~%.0f min on foot", fl.seconds / 60, fl.learned and "learned" or "estimated", fl.after) }
-        end
-        if zone then
-            steps[#steps + 1] = { kind = "zone", key = "zone:" .. zone.mapID, mapID = zone.mapID, x = zone.x, y = zone.y, quests = {},
-                                  short = zone.name, label = "Go to " .. zone.name, xp = zone.xp, zone = zone,
-                                  note = string.format("%d quests for level %d, ~%.0f xp; nearest giver %s%s", zone.n, level, zone.xp, zone.giver or "?",
-                                                       zone.yards and string.format(", %.0f yd", zone.yards) or "") }
+        if zone then self:ZoneSteps(zone, mapID, px, py, level, steps) end
+    elseif hasDB then
+        local st, z, cmp = self:LeaveEarly(mapID, px, py, steps, cands, chosen, total)
+        if st then
+            zone, leave = z, cmp
+            front[1] = st
+            self:ZoneSteps(zone, mapID, px, py, level, front)
         end
     end
 
@@ -694,13 +780,20 @@ function LP:Plan()
     local hearth
     if zone then hearth = self:HearthStep(zone.mapID, zone.x, zone.y)
     elseif first and first.kind == "turnin" and first.elsewhere then hearth = self:HearthStep(first.mapID, first.x, first.y) end
-    if hearth then table.insert(steps, zone and #steps + 1 or 2, hearth) end
+    if hearth then
+        if leave then front[#front + 1] = hearth
+        else table.insert(steps, zone and #steps + 1 or 2, hearth) end
+    end
+    if leave then
+        for i = 2, #front do front[i].with = front[1].key end
+        for i = #front, 1, -1 do table.insert(steps, 1, front[i]) end
+    end
 
     local xp = 0
     for _, st in ipairs(steps) do if st.kind == "turnin" and st.xp then xp = xp + st.xp end end
     for _, c in ipairs(cands) do if chosen[c.id] then xp = xp + c.value end end
     local plan = { steps = steps, mapID = mapID, px = px, py = py, at = GetTime(), cands = cands, chosen = chosen, loop = loop, offMap = offMap, dry = dry, zone = zone,
-                   xp = xp, total = total, level = level, hasDB = hasDB }
+                   leave = leave, xp = xp, total = total, level = level, hasDB = hasDB }
     for i, st in ipairs(steps) do st.num = i end
     return plan
 end
@@ -744,7 +837,8 @@ end
 -- Rebuild the plan. Returns true when the current step changed. FO_GUIDE_PLANNED fires when the
 -- list of steps differs from the last plan (the map overlay redraws on it).
 function LP:Replan(reason)
-    local before = self:Current()
+    -- after a Reset nothing is current, and the old plan must not make its first step sticky again
+    local before = self.currentKey and self:Current() or nil
     local plan, err = self:Plan()
     self.plan = plan
     self.err = err
@@ -757,10 +851,17 @@ function LP:Replan(reason)
     return changed, after
 end
 
+-- The travel steps that go with a leave step (its zone, flight and hearth) park and return with it
+local function WithKey(self, key, fn)
+    for _, st in ipairs(self.plan and self.plan.steps or {}) do if st.with == key then fn(st.key) end end
+end
+
 function LP:Skip()
     local st = self:Current()
     if not st then return nil end
-    self.parked[st.key] = GetTime()
+    local now = GetTime()
+    self.parked[st.key] = now
+    if st.kind == "leave" then WithKey(self, st.key, function(k) self.parked[k] = now end) end
     self.skipOrder[#self.skipOrder + 1] = st.key
     self.currentKey = nil
     return st
@@ -770,6 +871,7 @@ function LP:Back()
     local key = table.remove(self.skipOrder)
     if not key then return nil end
     self.parked[key] = nil
+    WithKey(self, key, function(k) self.parked[k] = nil end)
     self.currentKey = key
     return self:Current()
 end
@@ -808,6 +910,8 @@ function LP:StepText(st, plain)
         return "Train at " .. Gold(plain, st.npc or "?") .. coords
     elseif st.kind == "hearth" then
         return "Set hearth at " .. Gold(plain, st.npc or "?") .. " in " .. (st.place or U.MapName(st.mapID)) .. coords
+    elseif st.kind == "leave" then
+        return "Nothing here beats " .. Gold(plain, st.short or "?")
     end
     return st.label or "?"
 end
@@ -819,7 +923,8 @@ function LP:ArrowLabel(st)
     elseif st.kind == "zone" then return "Go to: " .. (st.short or "?")
     elseif st.kind == "fly" then return "Fly: " .. (st.npc or "?")
     elseif st.kind == "train" then return "Train: " .. (st.npc or "?")
-    elseif st.kind == "hearth" then return "Hearth: " .. ((st.npc or "?"):gsub("^Innkeeper ", "")) end
+    elseif st.kind == "hearth" then return "Hearth: " .. ((st.npc or "?"):gsub("^Innkeeper ", ""))
+    elseif st.kind == "leave" then return "Leave for: " .. (st.short or "?") end
     return st.short or st.label or "?"
 end
 
@@ -886,6 +991,8 @@ function LP:Print()
     local dropped = {}
     for _, c in ipairs(plan.cands) do if c.why then dropped[#dropped + 1] = string.format("%s (%s)", c.name, c.why) end end
     if #dropped > 0 then print("  left out: %s", table.concat(dropped, ", ")) end
+    local lv = plan.leave
+    if lv then print("  leave: here ~%.0f xp/min, %s ~%.0f xp/min after travel%s", lv.here, lv.zone.name, lv.there, lv.held and " (kept from the last plan)" or "") end
     if not plan.hasDB then print("  QuestieDB is not installed: only your log is routed. Install it for pickups and zone suggestions.") end
 end
 
@@ -909,7 +1016,17 @@ function LP:Why()
                       z.walk and string.format("~%.0f min", z.walk) or "no known way")
             else print("  nothing left on this map; the flight is the faster way to the next zone.") end
         elseif cur.kind == "train" then print("  level %d has new ranks and this trainer is within %d yards of the loop; Skip parks it, closing a trainer window counts it done.", cur.level or 0, TRAIN_YARDS)
-        elseif cur.kind == "hearth" then print("  the route leaves for %s and your hearth is not there; the inn nearest to where the plan goes.", U.MapName(cur.mapID)) end
+        elseif cur.kind == "hearth" then print("  the route leaves for %s and your hearth is not there; the inn nearest to where the plan goes.", U.MapName(cur.mapID))
+        elseif cur.kind == "leave" then
+            local lv = plan.leave
+            if lv then
+                print("  what is left here pays ~%.0f xp/min (~%.0f xp over ~%.0f min: %.0f walking, %.0f for the pickups, %.0f of measured kills); %s pays ~%.0f xp/min after travel (~%.0f xp, %d quests at ~%.0f min each, %.0f min to get there).",
+                      lv.here, lv.hereBy.xp, lv.hereBy.minutes, lv.hereBy.walk, lv.hereBy.pickups, lv.hereBy.kills,
+                      lv.zone.name, lv.there, lv.thereBy.xp, lv.zone.n, lv.thereBy.per, lv.thereBy.travel)
+                print("  that is %.2fx; the bar is %.2fx (/fo guide leave <factor|off>)%s. Skip parks the suggestion and its travel steps for %d min.",
+                      lv.ratio, lv.margin, lv.held and ", kept from the last plan while it still pays more than here" or "", self.db.settings.parkMinutes or 10)
+            end
+        end
         if cur.chain then
             local names = {}
             for _, f in ipairs(cur.chain) do names[#names + 1] = f.name end

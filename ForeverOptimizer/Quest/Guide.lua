@@ -625,7 +625,7 @@ function ForeverOptimizer_GuideSkip() if FO.Guide then FO.Guide:Skip() end end
 function ForeverOptimizer_GuideToggle() if FO.Guide then FO.Guide:Toggle() end end
 
 G.commands = {
-    guide = { help = "leveling guide: (status) | auto (live route from your log and QuestieDB) | plan | zones | why | skip | back | sync | pickups <n> | list | use <n|name> (preset) | goto <step> | autoskip on|off | reset | show | hide | arrow on|off", fn = function(self, arg)
+    guide = { help = "leveling guide: (status) | auto (live route from your log and QuestieDB) | plan | zones | why | skip | back | sync | pickups <n> | leave <factor|off> (suggest another zone when it pays this many times what is left here) | list | use <n|name> (preset) | goto <step> | autoskip on|off | reset | show | hide | arrow on|off", fn = function(self, arg)
         local sub, rest = U.SplitCmd(arg or "")
         if sub == "" or sub == "status" then
             for _, l in ipairs(self:Lines()) do print("%s", l) end
@@ -642,6 +642,19 @@ G.commands = {
             if not n then print("guide pickups <n>: how many pickups the live route takes on at once (now %d)", FO.Planner.db.settings.maxPickups or 12) return end
             FO.Planner.db.settings.maxPickups = math.max(0, math.floor(n))
             print("live route takes on up to %d pickups.", FO.Planner.db.settings.maxPickups)
+            if self.live then self:Sync() end
+        elseif sub == "leave" then
+            local s = FO.Planner.db.settings
+            local n = tonumber(rest)
+            if rest == "off" then s.leaveMargin = 0
+            elseif n then s.leaveMargin = math.max(1, n)
+            else
+                print("guide leave <factor|off>: suggest leaving when another zone pays this many times what is left here per minute (now %s)",
+                      (s.leaveMargin or 0) > 0 and string.format("%.2f", s.leaveMargin) or "off")
+                return
+            end
+            if s.leaveMargin > 0 then print("live route suggests leaving when another zone pays %.2fx what is left here.", s.leaveMargin)
+            else print("live route never suggests leaving early; the next zone shows when the map is dry.") end
             if self.live then self:Sync() end
         elseif sub == "list" then
             local routes = self:Routes()
@@ -683,7 +696,7 @@ G.commands = {
             if self.db.arrow then lastArrowKey = nil self:PointArrow(true) elseif FO.Arrow then FO.Arrow:Clear() end
             print("guide arrow %s.", self.db.arrow and "on" or "off")
         else
-            print("guide: status | auto | plan | zones | why | skip | back | sync | pickups <n> | list | use <n> | goto <n> | autoskip on|off | reset | show | hide | arrow on|off")
+            print("guide: status | auto | plan | zones | why | skip | back | sync | pickups <n> | leave <factor|off> | list | use <n> | goto <n> | autoskip on|off | reset | show | hide | arrow on|off")
         end
     end },
 }

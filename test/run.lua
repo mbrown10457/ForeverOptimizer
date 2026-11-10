@@ -1121,6 +1121,60 @@ S.fire("TRAINER_CLOSED")
 SlashCmdList.FOREVEROPTIMIZER("guide sync")
 lplan = LPm.plan
 check(LPm:CharState().trainedAt == 23 and lidx("train") == nil and #lplan.steps == 5, "closing the trainer window records level 23 and the train step is gone (" .. tostring(LPm:CharState().trainedAt) .. ", " .. #lplan.steps .. ")")
+-- leaving early: four quests at Far Away on 1426 against what is left here once the ear drop is known to be slow (2 % from a hundred kills on
+-- this character: 450 kills at the measured gap); the other zone's quests are costed at the median minutes of this map's candidates
+for id = 220, 223 do S.qdb.quests[id] = { name = "Far Quest " .. id, questLevel = 23, requiredLevel = 20, startedBy = { { 2499 } }, finishedBy = { { 2499 } }, objectives = {} } FO.QuestDB:Forget(id) end
+FO.QuestDB:InvalidateScan()
+local lhist = QE.db.history["101/1"]
+QE.db.history["101/1"] = { kills = 100, items = 2, text = "Bloodscalp Ear" }
+check(LPm.db.settings.leaveMargin == 1.5 and LPm.leaveMemo == nil, "leaveMargin defaults to 1.5 and nothing is remembered")
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+lplan = LPm.plan
+lkinds = {} for _, st in ipairs(lplan.steps) do lkinds[#lkinds + 1] = st.kind end
+local llv = lplan.leave
+local lmins = {} for _, c in ipairs(lplan.cands) do lmins[#lmins + 1] = c.minutes end
+check(llv and llv.zone.mapID == 1426 and llv.zone.n == 4 and llv.there > llv.here * 1.5 and not llv.held and llv.margin == 1.5 and math.abs(llv.ratio - llv.there / llv.here) < 1e-9,
+      "leave: the other zone pays more than half again what is left here (" .. tostring(llv and llv.here) .. " against " .. tostring(llv and llv.there) .. " xp/min)")
+check(llv and llv.hereBy.xp > 0 and llv.hereBy.kills > 100 and llv.hereBy.walk > 0 and llv.hereBy.pickups > 0 and llv.thereBy.xp == 4 * 2510 and llv.thereBy.per == FO.Util.Median(lmins) and llv.thereBy.travel == llv.zone.minutes,
+      "here counts the loop's walk, the pickups and the measured kills; there the travel and the quests at the median candidate minutes (" .. tostring(llv and llv.hereBy.kills) .. " min of kills)")
+local lleave = lplan.steps[1]
+check(#lplan.steps == 7 and lleave.kind == "leave" and lleave.key == "leave:1426" and lleave.mapID == 1426 and lleave.npc == "Far Away" and lleave.x == 0.1 and lkinds[2] == "zone" and lplan.steps[2].with == "leave:1426" and lkinds[3] == "do" and lkinds[7] == "turnin",
+      "the leave step comes first, the zone step with it, then the loop (" .. table.concat(lkinds, ",") .. ")")
+check(LPm:StepText(lleave, true) == "Nothing here beats Stranglethorn Vale" and LPm:ArrowLabel(lleave) == "Leave for: Stranglethorn Vale" and (LPm:StepDetail(lleave) or ""):find("xp on offer, 6 min away on foot; here pays ~", 1, true) ~= nil,
+      "leave step text, arrow label and detail (" .. tostring(LPm:StepDetail(lleave)) .. ")")
+check(LPm:Current() and LPm:Current().key == "leave:1426" and AR.target and AR.target.label == "Leave for: Stranglethorn Vale" and AR.target.mapID == 1426, "the leave step is current and the arrow points at the far giver (" .. tostring(AR.target and AR.target.label) .. ")")
+check(LPm.leaveMemo and LPm.leaveMemo.mapID == 1434 and LPm.leaveMemo.dest == 1426 and LPm.leaveMemo.at == GetTime(), "the decision is remembered with its time")
+SlashCmdList.FOREVEROPTIMIZER("guide plan") check(outHas("leave: here ~") and outHas("xp/min after travel"), "/fo guide plan prints both rates")
+SlashCmdList.FOREVEROPTIMIZER("guide why") check(outHas("what is left here pays ~") and outHas("the bar is 1.50x"), "/fo guide why prints the rates and the margin")
+SlashCmdList.FOREVEROPTIMIZER("guide skip")
+check(LPm.parked["leave:1426"] and LPm.parked["zone:1426"] and LPm:Current() and LPm:Current().kind == "do" and LPm:Current().key == lplan.steps[3].key, "skip parks the suggestion with its zone step; the loop's first step is current")
+SlashCmdList.FOREVEROPTIMIZER("guide back")
+check(not LPm.parked["leave:1426"] and not LPm.parked["zone:1426"] and LPm:Current().key == "leave:1426", "back brings the suggestion and its zone step back")
+SlashCmdList.FOREVEROPTIMIZER("guide leave") check(outHas("(now 1.50)"), "/fo guide leave shows the factor")
+SlashCmdList.FOREVEROPTIMIZER("guide leave off")
+check(LPm.db.settings.leaveMargin == 0 and LPm.plan.leave == nil and #LPm.plan.steps == 5 and LPm.leaveMemo == nil and outHas("never suggests leaving early"), "/fo guide leave off drops the suggestion")
+SlashCmdList.FOREVEROPTIMIZER("guide leave 1.5")
+check(LPm.db.settings.leaveMargin == 1.5 and LPm.plan.leave and #LPm.plan.steps == 7 and LPm.plan.steps[1].key == "leave:1426", "/fo guide leave 1.5 brings it back")
+-- hysteresis: at 6 % the ears cost a third as long, the zone pays between 1.0 and 1.5 times here, and the suggestion stays; without the memory it would not
+QE.db.history["101/1"] = { kills = 100, items = 6, text = "Bloodscalp Ear" }
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+llv = LPm.plan.leave
+check(llv and llv.held and llv.ratio >= 1 and llv.ratio < 1.5 and LPm.plan.steps[1].key == "leave:1426", "a replan within five minutes keeps the suggestion while the zone still pays more than here (" .. tostring(llv and llv.ratio) .. "x)")
+SlashCmdList.FOREVEROPTIMIZER("guide plan") check(outHas("(kept from the last plan)"), "/fo guide plan says it was kept")
+LPm.leaveMemo.at = LPm.leaveMemo.at - 301
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+check(LPm.plan.leave == nil and #LPm.plan.steps == 5, "after five minutes the margin has to be met again")
+QE.db.history["101/1"] = { kills = 100, items = 2, text = "Bloodscalp Ear" }
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+QE.db.history["101/1"] = { kills = 100, items = 50, text = "Bloodscalp Ear" }
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+check(LPm.plan.leave == nil and LPm.leaveMemo ~= nil and #LPm.plan.steps == 5, "a zone that no longer pays more than here is not kept")
+for id = 220, 223 do S.qdb.quests[id] = nil FO.QuestDB:Forget(id) end
+FO.QuestDB:InvalidateScan()
+QE.db.history["101/1"] = lhist
+LPm.leaveMemo = nil
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+check(#LPm.plan.steps == 5 and LPm.plan.leave == nil, "the plan is back to five steps without the far quests")
 -- another map with nothing to pick up: turn-ins elsewhere, then the zone with the most xp on offer, then the hearth at that zone's inn
 S.pos.map = 1426
 GD:Refresh("tick")
