@@ -20,7 +20,8 @@ local print = FO:Printer("Quest")
 --   elsewhere   turn-ins on other maps follow the loop
 --   leaving     when the map has nothing left, quests that lead away are
 --               picked up last, then the next zone: the map with the most xp
---               on offer for your level, nearer maps counting for more; when
+--               on offer for your level, nearer maps counting for more; a
+--               flight counts when it beats walking (Fly step first); when
 --               your hearth is not there, set it at the zone's inn on arrival
 --
 -- The plan is rebuilt on every quest log change, map change and /fo guide sync.
@@ -44,6 +45,16 @@ local function Level() return U.Num(UnitLevel and UnitLevel("player")) or FO.Pla
 
 local function Yards(mapID, x1, y1, x2, y2)
     return U.YardsBetween(mapID, x1, y1, x2, y2) or math.sqrt((x1 - x2) ^ 2 + (y1 - y2) ^ 2) * 3000
+end
+
+-- The subzone an NPC stands in when the client can name its area, else the map
+local function Place(row)
+    local name
+    if row.zoneID and row.zoneID > 0 and C_Map and C_Map.GetAreaInfo then
+        local ok, r = pcall(C_Map.GetAreaInfo, row.zoneID)
+        name = ok and U.Str(r) or nil
+    end
+    return name or U.MapName(row.mapID)
 end
 
 -- ---------------------------------------------------------------------------
@@ -337,9 +348,101 @@ function LP:Candidates(mapID, px, py)
 end
 
 -- ---------------------------------------------------------------------------
+-- Travel: on foot or by flight
+-- ---------------------------------------------------------------------------
+-- A flight master's place is the area it stands in (Place); the flight timer keeps its routes by the
+-- taxi nodes' short names ("Crossroads" for "Crossroads, The Barrens"), so the two are matched
+-- case-insensitively, substring either way. Flight seconds for a pair of flight masters: the learned
+-- duration (either direction) when the timer has one, else the world distance between them at FLY
+-- plus boarding; nil when the client cannot place both on one continent and nothing was learned.
+local FLY = 16         -- yards per second in the air
+local BOARD = 30       -- seconds from the click to the lift-off
+
+local function PlaceMatches(a, b)
+    a, b = type(a) == "string" and a:lower() or "", type(b) == "string" and b:lower() or ""
+    if a == "" or b == "" then return false end
+    return a == b or a:find(b, 1, true) ~= nil or b:find(a, 1, true) ~= nil
+end
+
+local function FmPlace(fm)
+    if not fm.place then fm.place = Place(fm) end
+    return fm.place
+end
+
+-- Seconds the flight timer learned between two places, and the route's own names; nil when unknown
+function LP:LearnedFlight(fromPlace, toPlace)
+    local FT = FO.FlightTimer
+    local routes = FT and FT.db and FT.db.routes
+    if not routes then return nil end
+    local est = FT:Estimate(fromPlace, toPlace)
+    if est then return est, fromPlace, toPlace end
+    for _, r in pairs(routes) do
+        if (r.n or 0) > 0 then
+            if PlaceMatches(r.from, fromPlace) and PlaceMatches(r.to, toPlace) then return r.total / r.n, r.from, r.to end
+            if PlaceMatches(r.to, fromPlace) and PlaceMatches(r.from, toPlace) then return r.total / r.n, r.to, r.from end
+        end
+    end
+    return nil
+end
+
+-- Seconds between two flight masters. Returns seconds, learned (bool), from, to; nil when unknown.
+function LP:FlightSeconds(fm, dest)
+    local from, to = FmPlace(fm), FmPlace(dest)
+    local learned, rf, rt = self:LearnedFlight(from, to)
+    if learned then return learned, true, rf or from, rt or to end
+    local yards = U.WorldYards(fm.mapID, fm.x, fm.y, dest.mapID, dest.x, dest.y)
+    if not yards then return nil end
+    return yards / FLY + BOARD, false, from, to
+end
+
+-- How to get from the player to a point on a map: the walk (yards / RUN, nil across continents) against
+-- the best flight when both maps have a flight master: the walk to the local one, the flight and the walk
+-- from the destination's to the point. Returns a travel row:
+--   { via = "walk" | "flight", minutes (nil when neither is known), yards, walk (minutes on foot),
+--     fm = { id, x, y, name, mapID, place } (the local flight master), flight = { from, to, seconds, learned, after (minutes on foot after landing) } }
+function LP:Travel(pmap, px, py, mapID, x, y)
+    local QDB = FO.QuestDB
+    local yards = U.WorldYards(pmap, px, py, mapID, x, y)
+    local t = { via = "walk", yards = yards, walk = yards and yards / RUN or nil }
+    t.minutes = t.walk
+    if not (QDB and QDB.available and pmap and px and mapID and x) then return t end
+    local dests = QDB:FlightMasters(mapID)
+    if #dests == 0 then return t end
+    local best
+    for _, fm in ipairs(QDB:FlightMasters(pmap)) do
+        local toFm = Yards(pmap, px, py, fm.x, fm.y) / RUN
+        for _, d in ipairs(dests) do
+            if d.id ~= fm.id then
+                local seconds, learned, from, to = self:FlightSeconds(fm, d)
+                if seconds then
+                    local after = Yards(mapID, d.x, d.y, x, y) / RUN
+                    local minutes = toFm + seconds / 60 + after
+                    if not best or minutes < best.minutes then
+                        best = { minutes = minutes, fm = { id = fm.id, x = fm.x, y = fm.y, name = fm.name, mapID = fm.mapID, place = from },
+                                 flight = { from = from, to = to, seconds = seconds, learned = learned, after = after, dest = d.name } }
+                    end
+                end
+            end
+        end
+    end
+    if best and (not t.walk or best.minutes < t.walk) then
+        t.via, t.minutes, t.fm, t.flight = "flight", best.minutes, best.fm, best.flight
+    end
+    return t
+end
+
+-- "12 min by flight from Crossroads" | "8 min on foot" | "far"
+function LP:TravelText(t)
+    if t.via == "flight" and t.minutes then return string.format("%.0f min by flight from %s", t.minutes, t.flight.from) end
+    if t.minutes then return string.format("%.0f min on foot", t.minutes) end
+    return "far"
+end
+
+-- ---------------------------------------------------------------------------
 -- Zones: where to go when this map is done
 -- ---------------------------------------------------------------------------
--- rows = { { mapID, name, n, xp, x, y, giver, yards, score }, ... } best first. Cached five minutes per level.
+-- rows = { { mapID, name, n, xp, x, y, giver, yards, minutes, via, walk, fm, flight, score, here }, ... } best first:
+-- the nearest giver by straight line, then the travel to it. Cached five minutes per level.
 function LP:Zones(force)
     local QDB = FO.QuestDB
     if not (QDB and QDB.available) then return {} end
@@ -371,8 +474,10 @@ function LP:Zones(force)
     end
     local rows = {}
     for _, row in pairs(byMap) do
+        local t = self:Travel(pmap, px, py, row.mapID, row.x, row.y)
+        row.yards, row.minutes, row.via, row.walk, row.fm, row.flight = t.yards, t.minutes, t.via, t.walk, t.fm, t.flight
         -- a zone half an hour away is worth half
-        row.score = row.xp / (1 + (row.yards and (row.yards / RUN) / 30 or 1))
+        row.score = row.xp / (1 + (row.minutes or 30) / 30)
         row.here = row.mapID == pmap
         rows[#rows + 1] = row
     end
@@ -430,16 +535,6 @@ function LP:TrainStep(mapID, stops, px, py)
              short = best.name, label = "Train at " .. best.name, note = string.format("level %d spells", level), leg = bestD, level = level }, after
 end
 
--- The subzone an NPC stands in when the client can name its area, else the map
-local function Place(row)
-    local name
-    if row.zoneID and row.zoneID > 0 and C_Map and C_Map.GetAreaInfo then
-        local ok, r = pcall(C_Map.GetAreaInfo, row.zoneID)
-        name = ok and U.Str(r) or nil
-    end
-    return name or U.MapName(row.mapID)
-end
-
 local function BindNames(bind, name)
     return bind ~= "" and type(name) == "string" and name ~= "" and bind:lower():find(name:lower(), 1, true) ~= nil
 end
@@ -472,7 +567,7 @@ end
 -- ---------------------------------------------------------------------------
 -- Steps
 -- ---------------------------------------------------------------------------
--- step = { kind = "pickup"|"do"|"turnin"|"away"|"zone"|"train"|"hearth", key, mapID, x, y, short, label (with verb), leg,
+-- step = { kind = "pickup"|"do"|"turnin"|"away"|"fly"|"zone"|"train"|"hearth", key, mapID, x, y, short, label (with verb), leg,
 --          quests = { [qid] = title }, note, xp, stop (router stop, on-map kinds),
 --          chain = { { id, name, xp, giver, same }, ... } and chainXP on a turn-in that unlocks follow-ups here }
 local function SortedKeys(t) local k = {} for key in pairs(t or {}) do k[#k + 1] = tostring(key) end table.sort(k) return k end
@@ -482,7 +577,7 @@ local function StopKey(st)
     return st.kind .. ":" .. table.concat(SortedKeys(st.quests), ",")
 end
 
-local VERB = { pickup = "Pick up", ["do"] = "Do", turnin = "Turn in", away = "Pick up", zone = "Go to", train = "Train", hearth = "Set hearth" }
+local VERB = { pickup = "Pick up", ["do"] = "Do", turnin = "Turn in", away = "Pick up", fly = "Fly to", zone = "Go to", train = "Train", hearth = "Set hearth" }
 
 function LP:StepFromStop(st)
     local step = { kind = st.kind == "objective" and "do" or st.kind, key = StopKey(st), mapID = st.mapID, x = st.x, y = st.y,
@@ -578,6 +673,13 @@ function LP:Plan()
                                   short = c.name .. " from " .. (c.giver or "?"), label = "Pick up " .. c.name, xp = c.xp, note = "leads to " .. c.elsewhere, leg = c.dist }
         end
         zone = self:NextZone()
+        if zone and zone.via == "flight" then
+            -- the flight beats walking: the flight master first, the zone step points at the giver on arrival
+            local fm, fl = zone.fm, zone.flight
+            steps[#steps + 1] = { kind = "fly", key = "fly:" .. zone.mapID, mapID = mapID, x = fm.x, y = fm.y, npc = fm.name, npcID = fm.id, quests = {},
+                                  short = zone.name .. " from " .. fm.name, label = "Fly to " .. zone.name, dest = zone.name, zone = zone, leg = Yards(mapID, px, py, fm.x, fm.y),
+                                  note = string.format("flight ~%.0f min (%s), then ~%.0f min on foot", fl.seconds / 60, fl.learned and "learned" or "estimated", fl.after) }
+        end
         if zone then
             steps[#steps + 1] = { kind = "zone", key = "zone:" .. zone.mapID, mapID = zone.mapID, x = zone.x, y = zone.y, quests = {},
                                   short = zone.name, label = "Go to " .. zone.name, xp = zone.xp, zone = zone,
@@ -700,6 +802,8 @@ function LP:StepText(st, plain)
         return string.format("Turn in %s to %s%s%s", Gold(plain, what), st.npc or "?", st.elsewhere and (" in " .. U.MapName(st.mapID)) or "", coords)
     elseif st.kind == "zone" then
         return "Go to " .. Gold(plain, st.short or "?")
+    elseif st.kind == "fly" then
+        return "Fly to " .. Gold(plain, st.dest or st.short or "?") .. " from " .. (st.npc or "?") .. coords
     elseif st.kind == "train" then
         return "Train at " .. Gold(plain, st.npc or "?") .. coords
     elseif st.kind == "hearth" then
@@ -713,6 +817,7 @@ function LP:ArrowLabel(st)
     if st.kind == "pickup" or st.kind == "away" then return "Pick up: " .. (st.npc or "?")
     elseif st.kind == "turnin" then return "Turn in: " .. (st.npc or "?")
     elseif st.kind == "zone" then return "Go to: " .. (st.short or "?")
+    elseif st.kind == "fly" then return "Fly: " .. (st.npc or "?")
     elseif st.kind == "train" then return "Train: " .. (st.npc or "?")
     elseif st.kind == "hearth" then return "Hearth: " .. ((st.npc or "?"):gsub("^Innkeeper ", "")) end
     return st.short or st.label or "?"
@@ -795,7 +900,14 @@ function LP:Why()
             print("  nearest stop of the loop that is ready: objectives come before their turn-in, pickups before their objectives.")
         elseif cur.kind == "turnin" then print("  the loop here is done; this turn-in is on another map.")
         elseif cur.kind == "away" then print("  nothing left on this map; this quest continues elsewhere, so take it before you go.")
-        elseif cur.kind == "zone" then print("  nothing left on this map; this zone has the most xp on offer for your level.")
+        elseif cur.kind == "zone" then print("  nothing left on this map; this zone has the most xp on offer for your level%s.", cur.zone and cur.zone.via == "flight" and " (by flight)" or "")
+        elseif cur.kind == "fly" then
+            local z, fl = cur.zone, cur.zone and cur.zone.flight
+            if z and fl then
+                print("  nothing left on this map; %s pays the most for your level and the flight %s -> %s (~%.0f min, %s) gets you there in ~%.0f min against %s on foot.",
+                      z.name, fl.from, fl.to, fl.seconds / 60, fl.learned and "a timed flight" or "estimated from the distance", z.minutes or 0,
+                      z.walk and string.format("~%.0f min", z.walk) or "no known way")
+            else print("  nothing left on this map; the flight is the faster way to the next zone.") end
         elseif cur.kind == "train" then print("  level %d has new ranks and this trainer is within %d yards of the loop; Skip parks it, closing a trainer window counts it done.", cur.level or 0, TRAIN_YARDS)
         elseif cur.kind == "hearth" then print("  the route leaves for %s and your hearth is not there; the inn nearest to where the plan goes.", U.MapName(cur.mapID)) end
         if cur.chain then
@@ -820,10 +932,11 @@ end
 function LP:PrintZones()
     local rows = self:Zones(true)
     if #rows == 0 then print("zones: nothing on offer for level %d%s.", Level(), (FO.QuestDB and FO.QuestDB.available) and "" or " (QuestieDB not installed)") return end
-    print("Zones with quests for level %d (quests, xp on offer, distance; nearer counts for more):", Level())
+    print("Zones with quests for level %d (quests, xp on offer, travel; nearer counts for more):", Level())
     for i, r in ipairs(rows) do
         if i > 10 then break end
-        print("  %-24s %3d quests  ~%6.0f xp  %s%s", U.Trunc(r.name, 24), r.n, r.xp, r.yards and string.format("%.0f yd", r.yards) or "far", r.here and "  |cff80ff80(here)|r" or "")
+        print("  %-24s %3d quests  ~%6.0f xp  %s%s%s", U.Trunc(r.name, 24), r.n, r.xp, self:TravelText(r),
+              r.yards and string.format(" (%.0f yd)", r.yards) or "", r.here and "  |cff80ff80(here)|r" or "")
     end
 end
 

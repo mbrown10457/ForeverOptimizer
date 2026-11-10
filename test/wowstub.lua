@@ -313,11 +313,13 @@ NUM_BAG_SLOTS, BANK_CONTAINER, NUM_BANKBAGSLOTS = 4, -1, 7
 
 -- Map ------------------------------------------------------------------------
 S.pos = { map = 1434, x = 0.40, y = 0.50 }
+S.areas = {}   -- areaID -> name for C_Map.GetAreaInfo; empty by default
 C_Map = {
     GetBestMapForUnit = function() return S.pos.map end,
     GetPlayerMapPosition = function() return { GetXY = function() return S.pos.x, S.pos.y end } end,
     GetMapWorldSize = function() return 6000, 4000 end,
     GetMapInfo = function(id) return { name = "Stranglethorn Vale", mapID = id } end,
+    GetAreaInfo = function(id) return S.areas[id] end,
     GetMapArtID = function(id) return id end,
     GetMapArtLayers = function(id) return { { layerWidth = 1002, layerHeight = 668, tileWidth = 256, tileHeight = 256 } } end,
     CanSetUserWaypointOnMap = function() return true end,

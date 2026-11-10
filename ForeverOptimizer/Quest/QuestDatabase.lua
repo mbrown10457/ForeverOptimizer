@@ -138,12 +138,12 @@ function Q:NpcSubName(npcID) return U.Str(Call(NA and NA.subName, npcID)) end
 function Q:NpcFlags(npcID) return U.Num(Call(NA and NA.npcFlags, npcID)) or 0 end
 
 -- ---------------------------------------------------------------------------
--- Services: trainers and innkeepers per map
+-- Services: trainers, innkeepers and flight masters per map
 -- ---------------------------------------------------------------------------
--- QuestieDB keeps Blizzard's NPC flags. Trainers also carry a subName ("Hunter Trainer", "Innkeeper"),
--- which decides the class and stands in when the flags are missing. The index is built once per session
--- from two cheap reads per NPC (flags, then the subName) like InBand does for quests; the spawns of the
--- few hundred that match are read then. rows = { { id, name, subName, flags, zoneID, mapID, x, y }, ... }
+-- QuestieDB keeps Blizzard's NPC flags. Trainers also carry a subName ("Hunter Trainer", "Innkeeper",
+-- "Flight Master"), which decides the class and stands in when the flags are missing. The index is built
+-- once per session from two cheap reads per NPC (flags, then the subName) like InBand does for quests;
+-- the spawns of the few hundred that match are read then. rows = { { id, name, subName, flags, zoneID, mapID, x, y }, ... }
 local NPC_FLAG = { TRAINER = 16, CLASS_TRAINER = 32, FLIGHT_MASTER = 8192, INNKEEPER = 65536 }
 Q.NPC_FLAG = NPC_FLAG
 local function HasFlag(flags, bit) return (flags % (bit * 2)) >= bit end
@@ -158,12 +158,13 @@ local function ServiceIndex(self)
         local low = sub and sub:lower() or ""
         local kind
         if HasFlag(flags, NPC_FLAG.INNKEEPER) or low:find("innkeeper", 1, true) then kind = "innkeeper"
+        elseif HasFlag(flags, NPC_FLAG.FLIGHT_MASTER) or low:find("flight master", 1, true) then kind = "flightmaster"
         elseif HasFlag(flags, NPC_FLAG.TRAINER) or low:find("trainer", 1, true) then kind = "trainer" end
         if kind then
             local name, zoneID = self:NpcName(id) or ("npc " .. id), U.Num(Call(NA.zoneID, id))
             for _, sp in ipairs(self:NpcSpawns(id)) do
                 local byMap = services[sp[1]]
-                if not byMap then byMap = { trainer = {}, innkeeper = {} } services[sp[1]] = byMap end
+                if not byMap then byMap = { trainer = {}, innkeeper = {}, flightmaster = {} } services[sp[1]] = byMap end
                 local rows = byMap[kind]
                 rows[#rows + 1] = { id = id, name = name, subName = sub, flags = flags, zoneID = zoneID, mapID = sp[1], x = sp[2], y = sp[3] }
             end
@@ -190,6 +191,12 @@ function Q:Innkeepers(mapID)
     if not self.available or not mapID then return {} end
     local byMap = ServiceIndex(self)[mapID]
     return byMap and byMap.innkeeper or {}
+end
+
+function Q:FlightMasters(mapID)
+    if not self.available or not mapID then return {} end
+    local byMap = ServiceIndex(self)[mapID]
+    return byMap and byMap.flightmaster or {}
 end
 
 -- true when the NPC trains this class (subName "<class> Trainer", else the class trainer flag),

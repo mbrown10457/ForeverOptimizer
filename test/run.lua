@@ -1146,6 +1146,49 @@ S.player.bind = "Booty Bay"
 LPm:CharState().hearth = nil
 SlashCmdList.FOREVEROPTIMIZER("guide zones") check(outHas("Zones with quests for level 23") and outHas("2 quests"), "/fo guide zones ranks maps")
 check(AR.target and AR.target.label:find("Turn in: ", 1, true) and AR.target.mapID == 1434, "arrow points across maps at the first turn-in (" .. tostring(AR.target and AR.target.label) .. ")")
+-- flights: a flight master 60 yards from the player on 1426 and one 40 yards from Nimboya on 1434 beat the 1480-yard walk;
+-- first estimated from the distance, then with a timed flight between the two places (recorded the other way, by the taxi node's short name)
+S.qdb.npcs[3010] = { name = "Gryphon Master Talonaxe", subName = "Flight Master", npcFlags = 8192, zoneID = 131, spawns = { [1] = { { 41.0, 50.0 } } } }
+S.qdb.npcs[3011] = { name = "Thysta", subName = "Flight Master", npcFlags = 8192, zoneID = 117, spawns = { [33] = { { 48.0, 84.0 } } } }
+S.areas[131], S.areas[117] = "Kharanos", "Grom'gol Base Camp"
+FO.QuestDB:InvalidateServices()
+check(#FO.QuestDB:FlightMasters(1426) == 1 and FO.QuestDB:FlightMasters(1426)[1].name == "Gryphon Master Talonaxe" and #FO.QuestDB:FlightMasters(1434) == 1 and #FO.QuestDB:Trainers(1426) == 0,
+      "the NPC index finds flight masters per map")
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+lplan = LPm.plan
+lkinds = {} for _, st in ipairs(lplan.steps) do lkinds[#lkinds + 1] = st.kind end
+local lzone = lplan.zone
+check(lzone and lzone.via == "flight" and lzone.flight and not lzone.flight.learned and lzone.fm and lzone.fm.name == "Gryphon Master Talonaxe" and lzone.flight.from == "Kharanos" and lzone.flight.to == "Grom'gol Base Camp",
+      "zone row travels by flight, estimated from the distance between the flight masters (" .. tostring(lzone and lzone.via) .. ", " .. tostring(lzone and lzone.flight and lzone.flight.from) .. ")")
+-- 1423 yards between the flight masters at 16 yd/s plus 30 s boarding, 60 yards to the local one and 40 from the other to Nimboya on foot
+check(lzone and lzone.walk and math.abs(lzone.walk - 1480 / 420) < 0.01 and math.abs(lzone.flight.seconds - (1423 / 16 + 30)) < 0.5 and lzone.minutes < lzone.walk and math.abs(lzone.minutes - (100 / 420 + lzone.flight.seconds / 60)) < 0.01 and lzone.yards and math.abs(lzone.yards - 1480) < 1,
+      "the row keeps the walk, the yards and the smaller travel time (" .. tostring(lzone and lzone.minutes) .. " min against " .. tostring(lzone and lzone.walk) .. " on foot)")
+check(#lplan.steps == 5 and lkinds[3] == "fly" and lkinds[4] == "zone" and lkinds[5] == "hearth" and lplan.steps[3].key == "fly:1434" and lplan.steps[3].mapID == 1426 and lplan.steps[3].npc == "Gryphon Master Talonaxe" and lplan.steps[4].key == "zone:1434",
+      "a fly step precedes the zone step, the hearth step still follows (" .. table.concat(lkinds, ",") .. ")")
+local lfly = lplan.steps[3]
+check(lfly and LPm:StepText(lfly, true) == "Fly to Stranglethorn Vale from Gryphon Master Talonaxe (41.0, 50.0)" and LPm:ArrowLabel(lfly) == "Fly: Gryphon Master Talonaxe" and lfly.short == "Stranglethorn Vale from Gryphon Master Talonaxe" and lfly.label == "Fly to Stranglethorn Vale",
+      "fly step text and arrow label (" .. tostring(lfly and LPm:StepText(lfly, true)) .. ")")
+check(lfly and (LPm:StepDetail(lfly) or ""):find("flight ~2 min (estimated), then ~0 min on foot", 1, true) ~= nil and math.abs((lfly.leg or 0) - 60) < 1, "fly step detail says the flight is estimated (" .. tostring(lfly and LPm:StepDetail(lfly)) .. ")")
+LPm.currentKey = lfly and lfly.key
+SlashCmdList.FOREVEROPTIMIZER("guide why") check(outHas("the flight Kharanos -> Grom'gol Base Camp") and outHas("estimated from the distance"), "/fo guide why explains the fly step")
+LPm.currentKey = nil
+SlashCmdList.FOREVEROPTIMIZER("guide zones") check(outHas("min by flight from Kharanos") and outHas("(1480 yd)"), "/fo guide zones shows the travel estimate")
+local FTm = FO.FlightTimer
+FTm.db.routes["Grom'gol|Kharanos"] = { from = "Grom'gol", to = "Kharanos", n = 2, total = 120, min = 59, max = 61 }
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+lzone = LPm.plan.zone
+check(lzone and lzone.via == "flight" and lzone.flight.learned and lzone.flight.seconds == 60 and lzone.flight.from == "Kharanos" and lzone.flight.to == "Grom'gol" and math.abs(lzone.minutes - (100 / 420 + 1)) < 0.01,
+      "a timed flight between the places (recorded the other way, by the node's short name) replaces the estimate (" .. tostring(lzone and lzone.flight and lzone.flight.seconds) .. " s)")
+check((LPm:StepDetail(LPm.plan.steps[3]) or ""):find("flight ~1 min (learned)", 1, true) ~= nil, "fly step detail says the flight was timed")
+SlashCmdList.FOREVEROPTIMIZER("guide zones") check(outHas("1 min by flight from Kharanos"), "/fo guide zones shows the timed flight")
+FTm.db.routes["Grom'gol|Kharanos"] = nil
+S.qdb.npcs[3010] = nil S.qdb.npcs[3011] = nil S.areas[131], S.areas[117] = nil, nil FO.QuestDB:InvalidateServices()
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+lplan = LPm.plan
+lkinds = {} for _, st in ipairs(lplan.steps) do lkinds[#lkinds + 1] = st.kind end
+check(lplan.zone and lplan.zone.via == "walk" and lplan.zone.fm == nil and math.abs(lplan.zone.minutes - lplan.zone.walk) < 1e-9 and #lplan.steps == 4 and lkinds[3] == "zone" and lidx("fly") == nil,
+      "without flight masters the row walks and no fly step appears (" .. table.concat(lkinds, ",") .. ")")
+SlashCmdList.FOREVEROPTIMIZER("guide zones") check(outHas("min on foot"), "/fo guide zones says on foot")
 S.pos.map = 1434
 S.qdb.npcs[3000] = nil S.qdb.npcs[3001] = nil S.qdb.npcs[3002] = nil FO.QuestDB:InvalidateServices()
 LPm:CharState().trainedAt = nil
