@@ -214,12 +214,16 @@ function M:Layers(mapID)
             end
         end
     end
-    -- Numbered stops of the planned quest route (/fo route)
+    -- Numbered stops of the planned quest route (/fo route), or the live guide's loop when that is newer
     local R = FO.Router
-    if s.route ~= false and R and R.plan and R.plan.mapID == mapID then
-        for _, st in ipairs(R.plan.stops) do
+    local plan = R and R.plan
+    local live = FO.Guide and FO.Guide.live and FO.Planner and FO.Planner.plan and FO.Planner.plan.loop
+    if live and live.mapID == mapID and (not plan or plan.mapID ~= mapID or (not R.following and (live.at or 0) >= (plan.at or 0))) then plan = live end
+    if s.route ~= false and plan and plan.mapID == mapID then
+        local following = R and R.following and plan == R.plan
+        for _, st in ipairs(plan.stops) do
             rows[#rows + 1] = { kind = "route", name = string.format("%d. %s", st.num, st.label), x = st.x, y = st.y, n = 100, num = st.num,
-                                extra = string.format("%s, +%.0f yd%s", st.kind == "objective" and "objectives" or st.kind == "turnin" and "turn in" or "pick up", st.leg or 0, R.following and R.current and R.current.key == st.key and " (arrow)" or "") }
+                                extra = string.format("%s, +%.0f yd%s", st.kind == "objective" and "objectives" or st.kind == "turnin" and "turn in" or "pick up", st.leg or 0, following and R.current and R.current.key == st.key and " (arrow)" or "") }
         end
     end
     table.sort(rows, function(a, b) return (a.n or 1) > (b.n or 1) end)
@@ -619,6 +623,7 @@ M.messages = {
     FO_RARE = function(self) self.dirty = true end,
     FO_KILL = function(self) if self.db.settings.spawns then self.dirty = true end end,
     FO_ROUTE_PLANNED = function(self) self.dirty = true end,
+    FO_GUIDE_PLANNED = function(self) self.dirty = true end,
 }
 
 -- ---------------------------------------------------------------------------

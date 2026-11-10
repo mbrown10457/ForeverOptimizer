@@ -10,7 +10,7 @@ ForeverOptimizer/
                CombatLog, CombatFeed (UNIT_COMBAT stand-in for the missing combat log), DamageMeter (Blizzard's built-in meter as the source of amounts), AnalyticsEngine, Verify, Checklist
   Data/        Items, Spells, Talents, MapOverlays, Rotations, Routes, Nodes (generated seeds; scripts/build_*.py)
   Grinding/    XPTracker, LootTracker, MobDatabase, CombatStats, Meter, FarmingEfficiency, DowntimeAnalyzer
-  Quest/       QuestTracker, QuestDatabase (QuestieDB adapter), QuestEfficiency, QuestRoutePlanner (quest router), Guide (leveling guide)
+  Quest/       QuestTracker, QuestDatabase (QuestieDB adapter), QuestEfficiency, QuestRoutePlanner (quest router), LevelPlanner (live leveling route), Guide (guide window)
   Economy/     PriceHistory, AuctionHouseScanner, GoldPerHour, InventoryOptimizer, ItemAdvisor (vendor / disenchant / auction), ProfessionProfit
   Character/   GearEvaluator, TrainingPlanner, ConsumableTracker, ProgressionPlanner, Rotation, Runes
   Classes/     Hunter, AutoShot (timer bar), Warlock, Priest, Shaman
@@ -70,7 +70,7 @@ Everything is `/fo <command>`. `/fo help` lists them grouped by area. Highlights
 | HUD buttons | `hud list`, `hud click <button>` — every HUD tab has a row of buttons under the tabs (Meter: Fight / Last / Session, DPS / HPS, Mine; Overview: Pause, Reset, Lock, Sound, Flash; Leveling: objective and forced activity; Economy: Scan AH, Autoscan, Deals, Autosell, Sell trash; Character: builds; History: Newer / Older / Report). The command form exists for macros and key binds. |
 | Rotation | `rotation [check\|CLASS]`, `build [list\|<n>\|use <n>]`, `spell <name>` |
 | Quests | `nearby [all]`, `questinfo <id\|name>`, `qdb`, `route all` (quest database via QuestieDB, optional) |
-| Guide | `guide [list\|use <n>\|skip\|back\|goto <n>\|sync\|why\|autoskip on\|off\|reset\|show\|hide\|arrow on\|off]` — step-by-step leveling route with its own window and HUD tab; `arrow [<x> <y> [label]\|clear\|on\|off\|lock\|arrive <yards>\|scale <n>]` — the direction arrow |
+| Guide | `guide [auto\|plan\|zones\|why\|skip\|back\|sync\|pickups <n>\|list\|use <n>\|goto <n>\|autoskip on\|off\|reset\|show\|hide\|arrow on\|off]` — leveling guide window and HUD tab: the live route (default with QuestieDB) builds the next steps from your quest log and the quests you can pick up here, scored by xp per minute, and names the next zone when the map runs dry; `use <n>` switches to a preset step-by-step route; `arrow [<x> <y> [label]\|clear\|on\|off\|lock\|arrive <yards>\|scale <n>]` — the direction arrow |
 | Map | `map reveal\|tint [on\|off]`, `map [nodes\|rares\|spawns\|coords on\|off]`, `map herb\|ore off\|mine\|all`, `map seed on\|off\|skill on\|off`, `map minseen <n>`, `map refresh`, `coords`, `minimap [on\|off\|herb\|ore off\|mine\|all\|seed on\|off\|size <n>\|minseen <n>]` |
 | Setup | `checklist [reset]`, `alerts [...]`, `verify`, `errors [n\|clear]`, `seed [id\|name]`, `module [on\|off <name>]`, `dbstats`, `wipe <namespace\|all> confirm` |
 

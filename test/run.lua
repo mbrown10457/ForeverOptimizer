@@ -9,7 +9,7 @@ local function outHas(pat) for i = #S.out, 1, -1 do if S.out[i]:find(pat, 1, tru
 local function noErrors(label) check(#S.errors == 0, label .. " (no handler errors)") if #S.errors > 0 then for _, e in ipairs(S.errors) do print("   " .. e) end S.errors = {} end end
 
 local FO, order = S.loadAddon("ForeverOptimizer")
-check(#order == 62, "loaded " .. #order .. " files from TOC")
+check(#order == 63, "loaded " .. #order .. " files from TOC")
 check(#FO.modules >= 26, #FO.modules .. " modules registered")
 check(ForeverOptimizerDB == nil or true, "pre-login")
 
@@ -618,7 +618,7 @@ check(#RT.plan.stops == 3 and outHas("join the route"), "/fo route group brings 
 SlashCmdList.FOREVEROPTIMIZER("route skip")
 check(RT.current and RT.current.key ~= firstKey, "/fo route skip moves to the next stop")
 SlashCmdList.FOREVEROPTIMIZER("route stop")
-check(not RT.following and FO.Arrow.target == nil, "/fo route stop clears the arrow")
+check(not RT.following and (FO.Arrow.target == nil or (FO.Guide.live and not FO.Arrow.target.label:find("^%d+%. "))), "/fo route stop clears the router's arrow (the live guide takes it back: " .. tostring(FO.Arrow.target and FO.Arrow.target.label) .. ")")
 S.questTags = nil S.completeInLog = nil
 S.quests[2].objectives[1].finished = false S.quests[2].objectives[1].numFulfilled = 0
 QT.db.quests[102].objectives[1].points = {}   -- the fake tick above recorded a point under the player; later arrow tests expect the database spot
@@ -1009,6 +1009,45 @@ SlashCmdList.FOREVEROPTIMIZER("hud click Arrow")
 check(AR.target ~= nil, "HUD Guide tab buttons work")
 SlashCmdList.FOREVEROPTIMIZER("tab Overview")
 noErrors("leveling guide")
+
+-- Live route: steps built from the log and the pickups on this map, scored by xp per minute, next zone when the map is dry
+S.qdb.quests[207] = { name = "Group Thing", questLevel = 24, requiredLevel = 22, startedBy = { { 2497 } }, finishedBy = { { 2497 } }, objectives = { { { 580, "Bloodscalp Warrior" } } }, questFlags = 2 }
+local LPm = FO.Planner
+check(LPm ~= nil and LPm:RewardXP(201, 24) == 2680 and select(2, LPm:RewardXP(201, 24)) == "est" and LPm:RewardXP(1, 10) == 600 and LPm:Fade(16, 23) == 0.6 and LPm:Fade(20, 23) == 1, "reward estimate by quest level and the gray fade")
+SlashCmdList.FOREVEROPTIMIZER("guide auto")
+check(GD.live and GD.route == nil and LPm.plan ~= nil, "/fo guide auto switches to the live route (" .. tostring(LPm.err) .. ")")
+local lplan = LPm.plan
+local lkinds = {} for _, st in ipairs(lplan.steps) do lkinds[#lkinds + 1] = st.kind end
+check(#lplan.steps == 5 and lplan.chosen[201] and not lplan.chosen[207], "live route: two patches, the delivery pickup and two turn-ins (" .. table.concat(lkinds, ",") .. ")")
+local function lidx(kind, qid) for i, st in ipairs(lplan.steps) do if st.kind == kind and (not qid or st.quests[qid]) then return i end end end
+check(lidx("turnin", 201) and lidx("pickup", 201) and lidx("turnin", 201) > lidx("pickup", 201) and lidx("turnin", 102) > lidx("do", 102), "the delivery's turn-in waits for its pickup, turn-ins for their patches")
+local lcur = LPm:Current()
+-- the first step is the ear patch under the player's feet: the arrow arrives at once and holds it as "here:"
+check(lcur and lcur.key == lplan.steps[1].key and lcur.kind == "do" and AR.target and AR.target.label == "here: " .. lcur.short and AR.target.arrive == 0, "the arrow points at the first live step and holds the patch (" .. tostring(AR.target and AR.target.label) .. ")")
+check(GD:Lines()[1]:find("Live route", 1, true) and GD:Lines()[2] == LPm:StepText(lcur), "guide window shows the live plan")
+local lgroup for _, c in ipairs(lplan.cands) do if c.id == 207 then lgroup = c end end
+check(lgroup and lgroup.why == "group quest" and lplan.chosen[201] and lplan.xp > 2680, "group quest left out with a reason; plan xp counts the pickup (" .. tostring(lplan.xp) .. ")")
+SlashCmdList.FOREVEROPTIMIZER("guide skip")
+check(LPm:Current() and LPm:Current().key ~= lcur.key and LPm.parked[lcur.key] and outHas("skipped: "), "skip parks the step and moves on")
+SlashCmdList.FOREVEROPTIMIZER("guide back")
+check(LPm:Current() and LPm:Current().key == lcur.key and not LPm.parked[lcur.key], "back unparks it")
+SlashCmdList.FOREVEROPTIMIZER("guide why") check(outHas("Welcome to the Jungle") and outHas("chosen") and outHas("group quest"), "/fo guide why scores every pickup with a verdict")
+SlashCmdList.FOREVEROPTIMIZER("guide plan") check(outHas("Live route on") and outHas("left out: Group Thing (group quest)"), "/fo guide plan prints the steps and what was left out")
+SlashCmdList.FOREVEROPTIMIZER("guide list") check(outHas("0. Live route") and outHas("(active)"), "/fo guide list shows the live route as active")
+-- another map with nothing to pick up: turn-ins elsewhere, then the zone with the most xp on offer
+S.pos.map = 1426
+GD:Refresh("tick")
+lplan = LPm.plan
+lkinds = {} for _, st in ipairs(lplan.steps) do lkinds[#lkinds + 1] = st.kind end
+check(lplan.dry and #lplan.steps == 3 and lkinds[1] == "turnin" and lplan.steps[1].elsewhere and lkinds[3] == "zone" and lplan.steps[3].mapID == 1434, "dry map: turn-ins elsewhere then the next zone (" .. table.concat(lkinds, ",") .. ")")
+check(lplan.zone and lplan.zone.n == 2 and lplan.zone.yards and lplan.zone.yards > 0, "zone row counts the quests on offer and the distance (" .. tostring(lplan.zone and lplan.zone.n) .. ")")
+SlashCmdList.FOREVEROPTIMIZER("guide zones") check(outHas("Zones with quests for level 23") and outHas("2 quests"), "/fo guide zones ranks maps")
+check(AR.target and AR.target.label:find("Turn in: ", 1, true) and AR.target.mapID == 1434, "arrow points across maps at the first turn-in (" .. tostring(AR.target and AR.target.label) .. ")")
+S.pos.map = 1434
+S.qdb.quests[207] = nil FO.QuestDB:Forget(207) FO.QuestDB:InvalidateScan()
+SlashCmdList.FOREVEROPTIMIZER("guide use 1")
+check(not GD.live and GD.route and GD.route.key == "orc-troll-1-20", "/fo guide use returns to the preset route")
+noErrors("live route")
 
 -- Item advisor: vendor, disenchant or auction
 local IA = FO:GetModule("Economy.ItemAdvisor")

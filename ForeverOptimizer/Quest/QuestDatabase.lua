@@ -204,6 +204,25 @@ local function Dist(mapID, x1, y1, x2, y2)
     return U.YardsBetween(mapID, x1, y1, x2, y2) or math.sqrt((x1 - x2) ^ 2 + (y1 - y2) ^ 2) * 3000
 end
 
+-- Quest ids whose level fits a window around `level`: required level met, quest level at most
+-- `above` over and, unless `low`, at most `below` under (level 0 quests always pass). Only the
+-- two cheap level reads per quest; cached per window for the session.
+local bandCache = {}
+function Q:InBand(level, below, above, low)
+    if not self.available then return {} end
+    local key = string.format("%d:%d:%d:%s", level, below, above, tostring(low or false))
+    local c = bandCache[key]
+    if c then return c end
+    local out = {}
+    for _, qid in ipairs(Call(QA.GetAllIds) or {}) do
+        local req = U.Num(Call(QA.requiredLevel, qid)) or 0
+        local ql = U.Num(Call(QA.questLevel, qid)) or 0
+        if req <= level and ql <= level + above and (low or ql >= level - below or ql == 0) then out[#out + 1] = qid end
+    end
+    bandCache[key] = out
+    return out
+end
+
 -- Every quest you could pick up on this map, with the nearest giver position.
 function Q:AvailableOnMap(mapID, px, py)
     if not self.available or not mapID then return {} end
@@ -217,11 +236,8 @@ function Q:AvailableOnMap(mapID, px, py)
     local rows = {}
     local inLog = self:InLogSet()
     local QT = FO:GetModule("Quest.QuestTracker")
-    local ids = Call(QA.GetAllIds) or {}
-    for _, qid in ipairs(ids) do
-        local req = U.Num(Call(QA.requiredLevel, qid)) or 0
-        local ql = U.Num(Call(QA.questLevel, qid)) or 0
-        if req <= level and ql <= level + s.levelAbove and (s.showLowLevel or ql >= level - s.levelBelow or ql == 0) then
+    for _, qid in ipairs(self:InBand(level, s.levelBelow, s.levelAbove, s.showLowLevel)) do
+        do
             local q = self:Quest(qid)
             if q and self:Available(q, level, inLog) then
                 local best
@@ -247,7 +263,7 @@ function Q:AvailableOnMap(mapID, px, py)
     return rows
 end
 
-function Q:InvalidateScan() scanCache = {} end
+function Q:InvalidateScan() scanCache, bandCache = {}, {} end
 
 -- ---------------------------------------------------------------------------
 -- Objective and turn-in targets for a quest

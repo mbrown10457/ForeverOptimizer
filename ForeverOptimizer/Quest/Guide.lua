@@ -3,12 +3,22 @@ local U = FO.Util
 local print = FO:Printer("Quest")
 
 -- ===========================================================================
--- Step-by-step leveling guide. Routes live in Data\Routes.lua (generated from
--- scripts/routes/*.txt with QuestieDB names and coordinates baked in). Each
--- step is accept / complete / turn in a quest, go somewhere, set the hearth,
--- train, reach a level or a note. Quest steps complete themselves from the
--- quest log; travel steps complete when the arrow arrives; the rest are a
--- click. The direction arrow always points at the current step.
+-- Leveling guide window and HUD tab. Two sources of steps:
+--
+--   live route (default when QuestieDB is installed)  Quest.LevelPlanner builds
+--     the next steps from the quests in your log and the ones you can pick up
+--     here, scored by xp per minute, ordered by the quest router; turn-ins on
+--     other maps and the next zone follow when this map runs dry. Rebuilt on
+--     every quest log change. Skip parks a step for a while, Back unparks it.
+--
+--   preset routes (/fo guide use <n>)  Data\Routes.lua, generated from
+--     scripts/routes/*.txt with QuestieDB names and coordinates baked in. Each
+--     step is accept / complete / turn in a quest, go somewhere, set the
+--     hearth, train, reach a level or a note. Quest steps complete themselves
+--     from the quest log; travel steps when the arrow arrives; the rest are a
+--     click.
+--
+-- The direction arrow always points at the current step.
 -- ===========================================================================
 local G = FO:NewModule("Quest.Guide", {
     account = "guide",
@@ -17,6 +27,7 @@ local G = FO:NewModule("Quest.Guide", {
 FO.Guide = G
 
 G.route, G.index, G.current = nil, 1, nil
+G.live = false       -- steps come from Quest.LevelPlanner instead of a preset route
 G.absentSince = {}   -- step index -> GetTime() when its quest was first missing from the log
 local frame, widgets
 local lastArrowKey
@@ -150,9 +161,21 @@ function G:Gone(step, log)
     return nil
 end
 
+-- Live route: rebuild the plan, then point and render. Chat only when the step changes.
+function G:RefreshLive(reason)
+    local LP = FO.Planner
+    if not LP then return end
+    local changed, cur = LP:Replan(reason)
+    self.current, self.index = nil, nil
+    if changed or reason == "arrow" or reason == "init" or reason == "sync" then self:PointArrow(reason == "arrow") end
+    self:Render()
+    if changed and cur and reason ~= "init" and reason ~= "sync" then print("now: %s", LP:StepText(cur, true)) end
+end
+
 -- Walk forward from the saved position to the first step that is neither done, filtered nor gone.
 -- Steps skipped on the way are marked done and reported once (collected into `report` when given).
 function G:Refresh(reason, report)
+    if self.live then return self:RefreshLive(reason) end
     local r = self.route
     if not r then self.current = nil self:Render() return end
     local st = self:State()
@@ -195,6 +218,18 @@ end
 -- Start over from step 1 and let the log, the completed flags and the database sort every
 -- step: done ones pass, impossible ones are skipped, and one summary says what happened.
 function G:Sync()
+    if self.live then
+        local LP = FO.Planner
+        LP:Reset()
+        self:Refresh("sync")
+        local plan = LP.plan
+        if plan then
+            print("live route replanned: %d steps, ~%.0f xp on %s%s.", #plan.steps, plan.xp or 0, U.MapName(plan.mapID), plan.dry and " (this map is done)" or "")
+            local cur = LP:Current()
+            if cur then print("now: %s", LP:StepText(cur, true)) end
+        else print("live route: %s", LP.err or "no plan") end
+        return
+    end
     local r = self.route
     if not r then print("no route active.") return end
     local st = self:State()
@@ -225,6 +260,7 @@ end
 
 -- What the addon knows about the current step's quest: for when the guide seems stuck
 function G:Why()
+    if self.live then FO.Planner:Why() return end
     local step = self.current
     if not step then print("no current step.") return end
     print("step %d: %s", self.index, self:StepText(step, true))
@@ -275,6 +311,24 @@ function G:PointArrow(force)
     local A = FO.Arrow
     if not (A and self.db.arrow) then return end
     if FO.Router and FO.Router.following then return end   -- /fo route follow owns the arrow until stopped
+    if self.live then
+        local LP = FO.Planner
+        local st = LP and LP:Current()
+        if not (st and st.mapID and st.x) then if lastArrowKey then A:Clear() lastArrowKey = nil end return end
+        local key = string.format("live:%s:%d:%.4f:%.4f", st.key, st.mapID, st.x, st.y)
+        if key == lastArrowKey and not force then return end
+        lastArrowKey = key
+        -- NPC, zone and off-map steps keep pointing (the log or the map change moves on); an objective
+        -- patch is held as "here:" once reached, like the router does
+        if st.kind == "do" then
+            A:Set(st.mapID, st.x, st.y, LP:ArrowLabel(st), function()
+                if LP:Current() == st then A:Set(st.mapID, st.x, st.y, "here: " .. (st.short or "?"), nil, 0) end
+            end)
+        else
+            A:Set(st.mapID, st.x, st.y, LP:ArrowLabel(st), nil, 0)
+        end
+        return
+    end
     local step, i = self.current, self.index
     if not step then if lastArrowKey then A:Clear() lastArrowKey = nil end return end
     local m, x, y, label = self:Location(step)
@@ -327,8 +381,9 @@ end
 
 -- Lines for the HUD tab and /fo guide
 function G:Lines()
+    if self.live then return FO.Planner:Lines() end
     local r = self.route
-    if not r then return { "No route for this character. /fo guide list, /fo guide use <n>." } end
+    if not r then return { "No route for this character. /fo guide auto for the live route, /fo guide list for presets." } end
     local out = {}
     local n, i, step = #r.steps, self.index, self.current
     if not step then
@@ -357,6 +412,7 @@ end
 -- Actions
 -- ---------------------------------------------------------------------------
 function G:Use(route, keepProgress)
+    self.live = false
     self.route = route
     local st = self:State()
     if st.route ~= route.key or not keepProgress then st.route, st.pos, st.done, st.why = route.key, 1, {}, {} end
@@ -366,7 +422,27 @@ function G:Use(route, keepProgress)
     self:Refresh("init")
 end
 
+-- Switch to the live route built by Quest.LevelPlanner
+function G:UseLive()
+    self.live = true
+    self.route, self.current, self.index = nil, nil, nil
+    self:State().route = "live"
+    lastArrowKey = nil
+    if FO.Planner then FO.Planner:Reset() end
+    self:Refresh("init")
+end
+
 function G:Skip()
+    if self.live then
+        local st = FO.Planner:Skip()
+        if not st then return end
+        print("skipped: %s (comes back in %d min; Back brings it back now)", FO.Planner:StepText(st, true), FO.Planner.db.settings.parkMinutes or 10)
+        self:PointArrow(true)
+        self:Render()
+        local cur = FO.Planner:Current()
+        if cur then print("now: %s", FO.Planner:StepText(cur, true)) end
+        return
+    end
     if not (self.route and self.current) then return end
     self:State().done[self.index] = true
     self:Refresh("skip")
@@ -375,6 +451,14 @@ end
 local function ClearAbsent(from) for i in pairs(G.absentSince) do if i >= from then G.absentSince[i] = nil end end end
 
 function G:Back()
+    if self.live then
+        local st = FO.Planner:Back()
+        if not st then print("nothing skipped to go back to.") return end
+        self:PointArrow(true)
+        self:Render()
+        print("back to: %s", FO.Planner:StepText(st, true))
+        return
+    end
     if not self.route then return end
     local st = self:State()
     local i = self.index - 1
@@ -393,6 +477,7 @@ function G:Back()
 end
 
 function G:Goto(i)
+    if self.live then print("the live route has no fixed step numbers. Skip and Back move through it; /fo guide use <n> picks a preset route.") return end
     if not self.route then return end
     i = math.max(1, math.min(#self.route.steps, i))
     local st = self:State()
@@ -500,20 +585,39 @@ function G:OnInit() self.Schedule = U.Debounce(0.5, function() FO.TryCall("guide
 
 function G:OnEnable()
     local st = self:State()
-    local route = (st.route and self:FindRoute(st.route)) or self:PickRoute()
+    local hasDB = FO.QuestDB and FO.QuestDB.available
+    local route
+    if st.route == "live" then route = nil
+    elseif st.route then route = self:FindRoute(st.route)
+    elseif not hasDB then route = self:PickRoute() end
     Build()
-    if route then self:Use(route, true) else self:Refresh("init") end
+    if route then self:Use(route, true)
+    elseif hasDB or st.route == "live" then
+        self:UseLive()
+        if not st.route and self:PickRoute() then print("guide: live route from your quest log and QuestieDB. A preset route fits your character too: /fo guide list, /fo guide use <n>.") end
+    else self:Refresh("init") end
     if FO.Dashboard and FO.Dashboard.RegisterTab then
         FO.Dashboard:RegisterTab("Guide", 1.7, function() return self:Lines() end, function()
             return { { label = "Back", fn = function() self:Back() end }, { label = "Skip", fn = function() self:Skip() end },
-                     { label = "Sync", fn = function() self:Sync() end }, { label = "Arrow", fn = function() self:PointArrow(true) end },
+                     { label = function() return self.live and "Replan" or "Sync" end, fn = function() self:Sync() end },
+                     { label = "Arrow", fn = function() self:PointArrow(true) end },
+                     { label = "Plan", fn = function() if self.live then FO.Planner:Print() else for _, l in ipairs(self:Lines()) do print("%s", l) end end end },
                      { label = function() return (frame and frame:IsShown()) and "Hide window" or "Show window" end, fn = function() self:Toggle() end } }
         end)
     end
-    local tick = 0
-    self.OnTick = function(self2)
+    local tick, lastMap = 0, nil
+    self.OnTick = function(self2, now)
         tick = tick + 1
-        if tick % 5 == 0 and self2.route then self2:Refresh("tick") end
+        if self2.live then
+            -- replan when the map changes, when you have walked a way, or every half minute
+            local m, x, y = U.PlayerPosition()
+            local p = FO.Planner and FO.Planner.plan
+            local moved = p and p.px and m == p.mapID and x and (U.YardsBetween(m, x, y, p.px, p.py) or 0) > 100
+            if m ~= lastMap or moved or not p or (GetTime() - (p.at or 0)) > 30 then
+                lastMap = m
+                self2:Refresh("tick")
+            end
+        elseif tick % 5 == 0 and self2.route then self2:Refresh("tick") end
     end
 end
 
@@ -521,14 +625,29 @@ function ForeverOptimizer_GuideSkip() if FO.Guide then FO.Guide:Skip() end end
 function ForeverOptimizer_GuideToggle() if FO.Guide then FO.Guide:Toggle() end end
 
 G.commands = {
-    guide = { help = "leveling guide: (status) | list | use <n|name> | skip | back | goto <step> | sync | why | autoskip on|off | reset | show | hide | arrow on|off", fn = function(self, arg)
+    guide = { help = "leveling guide: (status) | auto (live route from your log and QuestieDB) | plan | zones | why | skip | back | sync | pickups <n> | list | use <n|name> (preset) | goto <step> | autoskip on|off | reset | show | hide | arrow on|off", fn = function(self, arg)
         local sub, rest = U.SplitCmd(arg or "")
         if sub == "" or sub == "status" then
             for _, l in ipairs(self:Lines()) do print("%s", l) end
+        elseif sub == "auto" or sub == "live" then
+            self:UseLive()
+            self:Show()
+            local plan = FO.Planner.plan
+            if plan then print("guide: live route, %d steps on %s.", #plan.steps, U.MapName(plan.mapID)) else print("guide: live route (%s).", FO.Planner.err or "no plan yet") end
+        elseif sub == "plan" then
+            if self.live then FO.Planner:Print() else for _, l in ipairs(self:Lines()) do print("%s", l) end end
+        elseif sub == "zones" then FO.Planner:PrintZones()
+        elseif sub == "pickups" then
+            local n = tonumber(rest)
+            if not n then print("guide pickups <n>: how many pickups the live route takes on at once (now %d)", FO.Planner.db.settings.maxPickups or 12) return end
+            FO.Planner.db.settings.maxPickups = math.max(0, math.floor(n))
+            print("live route takes on up to %d pickups.", FO.Planner.db.settings.maxPickups)
+            if self.live then self:Sync() end
         elseif sub == "list" then
             local routes = self:Routes()
-            if #routes == 0 then print("no routes loaded.") return end
-            print("routes (%s):", tostring(routes.source))
+            print("  0. Live route from your quest log and QuestieDB%s  /fo guide auto", self.live and " |cff80ff80(active)|r" or "")
+            if #routes == 0 then print("no preset routes loaded.") return end
+            print("preset routes (%s):", tostring(routes.source))
             for i, r in ipairs(routes) do
                 local races = {}
                 for k in pairs(r.races or {}) do races[#races + 1] = k end
@@ -548,6 +667,7 @@ G.commands = {
             if not n then print("guide goto <step number>") return end
             self:Goto(n)
         elseif sub == "reset" then
+            if self.live then self:Sync() return end
             if not self.route then print("no route active.") return end
             self:Use(self.route, false)
             print("guide reset to step 1.")
@@ -563,7 +683,7 @@ G.commands = {
             if self.db.arrow then lastArrowKey = nil self:PointArrow(true) elseif FO.Arrow then FO.Arrow:Clear() end
             print("guide arrow %s.", self.db.arrow and "on" or "off")
         else
-            print("guide: status | list | use <n> | skip | back | goto <n> | sync | why | autoskip on|off | reset | show | hide | arrow on|off")
+            print("guide: status | auto | plan | zones | why | skip | back | sync | pickups <n> | list | use <n> | goto <n> | autoskip on|off | reset | show | hide | arrow on|off")
         end
     end },
 }

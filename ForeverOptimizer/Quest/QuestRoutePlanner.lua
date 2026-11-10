@@ -245,6 +245,8 @@ end
 function RP:Plan(opts)
     opts = opts or {}
     local only = opts.only          -- { [qid] = true }: plan these quests only, say nothing, keep self.plan
+    local filter = opts.filter      -- { [qid] = true }: with pickups, offer only these (the leveling planner's choice)
+    local detached = opts.detached or only ~= nil   -- return the plan without making it the live one
     local s = self.db.settings
     local QT, QDB = FO:GetModule("Quest.QuestTracker"), FO.QuestDB
     local mapID, px, py = U.PlayerPosition()
@@ -345,7 +347,9 @@ function RP:Plan(opts)
     if includePickups and hasDB and not only then
         for _, r in ipairs(QDB:AvailableOnMap(mapID, px, py)) do
             local gk = self:GroupKind(r.id, r.q)
-            if gk and not includeGroup then
+            if filter and not filter[r.id] then
+                -- not chosen
+            elseif gk and not includeGroup then
                 skipped[#skipped + 1] = { qid = r.id, title = r.name, why = gk .. " (pickup)" }
             else
                 local stop = FindNPCStop(pickups, "pickup", mapID, r.x, r.y, mergeYards)
@@ -427,7 +431,7 @@ function RP:Plan(opts)
         st.after = st.after or {}
     end
     if #stops == 0 then
-        return nil, (#skipped > 0 or #offMap > 0) and "nothing to do on this map" or "no quest targets known on this map", { skipped = skipped, offMap = offMap }
+        return nil, (#skipped > 0 or #offMap > 0) and "nothing to do on this map" or "no quest targets known on this map", { skipped = skipped, offMap = offMap, mapID = mapID }
     end
 
     -- order: nearest neighbour under precedence, then 2-opt that keeps precedence
@@ -492,7 +496,7 @@ function RP:Plan(opts)
         lx, ly = st.x, st.y
     end
     local plan = { stops = order, total = total, mapID = mapID, skipped = skipped, offMap = offMap, at = now, pickups = includePickups }
-    if only then return plan end
+    if detached then return plan end
     self.plan = plan
     FO:Fire("FO_ROUTE_PLANNED", self.plan)
     return self.plan

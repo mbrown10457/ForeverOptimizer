@@ -9,6 +9,7 @@ local realprint = print
 print = function() end          -- silence harness checks
 dofile("test/run.lua")
 print = realprint
+SlashCmdList.FOREVEROPTIMIZER("guide auto")   -- the live route is the guide's default
 local D = FO.Dashboard
 local tabs
 for i = 1, 20 do local n, v = debug.getupvalue(D.SelectTab, i) if n == "tabs" then tabs = v end end
@@ -28,7 +29,7 @@ end
 D:SelectTab("Overview")
 SlashCmdList.FOREVEROPTIMIZER("build use 1")
 FO.Player.level = 12
-local cmds = { "verify", "checklist", "hunter", "rotation", "build", "combatlog", "qdb", "nearby", "route", "combat", "autoshot", "alerts", "map", "note first session", "errors", "mob 595", "eta 30", "dps session", "hps session", "meter", "help", "manual" }
+local cmds = { "verify", "checklist", "hunter", "rotation", "build", "combatlog", "qdb", "nearby", "route", "guide plan", "guide zones", "guide why", "combat", "autoshot", "alerts", "map", "note first session", "errors", "mob 595", "eta 30", "dps session", "hps session", "meter", "help", "manual" }
 for _, c in ipairs(cmds) do
     S.out = {}
     SlashCmdList.FOREVEROPTIMIZER(c)

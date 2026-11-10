@@ -1,0 +1,515 @@
+local ADDON, FO = ...
+local U = FO.Util
+local print = FO:Printer("Quest")
+
+-- ===========================================================================
+-- Live leveling planner: the guide's steps built from what is actually on
+-- offer, not a preset route.
+--
+--   candidates  every quest you could accept on this map (QuestieDB), scored
+--               by expected xp per minute: the reward (the log's own number,
+--               what a character of yours earned from it before, else a level
+--               estimate), faded as the quest turns gray, against the running
+--               from giver to objectives to finisher and the kills it needs
+--   loop        the quest router orders the chosen pickups with your log's
+--               objective patches and turn-ins: nearest first, then 2-opt
+--   elsewhere   turn-ins on other maps follow the loop
+--   leaving     when the map has nothing left, quests that lead away are
+--               picked up last, then the next zone: the map with the most xp
+--               on offer for your level, nearer maps counting for more
+--
+-- The plan is rebuilt on every quest log change, map change and /fo guide sync.
+-- Without QuestieDB it still routes the quest log; pickups and zones need it.
+-- ===========================================================================
+local LP = FO:NewModule("Quest.LevelPlanner", {
+    account = "planner",
+    defaults = { settings = { maxPickups = 12, minShare = 0.1, parkMinutes = 10, zoneBelow = 5, zoneAbove = 3 } },
+})
+FO.Planner = LP
+LP.plan = nil          -- { steps, mapID, at, cands, loop, offMap, dry, zone, xp, total }
+LP.parked = {}         -- step key -> GetTime() when skipped
+LP.skipOrder = {}      -- keys in the order they were skipped (for Back)
+LP.zoneCache = nil
+
+local RUN = 7 * 60     -- yards per minute on foot
+
+local function Level() return U.Num(UnitLevel and UnitLevel("player")) or FO.Player.level or 1 end
+
+local function Yards(mapID, x1, y1, x2, y2)
+    return U.YardsBetween(mapID, x1, y1, x2, y2) or math.sqrt((x1 - x2) ^ 2 + (y1 - y2) ^ 2) * 3000
+end
+
+-- ---------------------------------------------------------------------------
+-- Value: reward xp and the gray fade
+-- ---------------------------------------------------------------------------
+-- Reward xp: the client's number while the quest is in your log, else what a character of yours
+-- earned from it before, else a rough vanilla curve by quest level (about 4L²+20L to level 20,
+-- then ~170 more per level). Returns xp, source ("log" | "seen" | "est").
+function LP:RewardXP(qid, questLevel)
+    if GetQuestLogRewardXP then
+        local ok, xp = pcall(GetQuestLogRewardXP, qid)
+        xp = ok and U.Num(xp) or nil
+        if xp and xp > 0 then return xp, "log" end
+    end
+    local QT = FO:GetModule("Quest.QuestTracker")
+    local rec = QT and QT.db.quests[qid]
+    if rec and rec.rewardXP and rec.rewardXP > 0 then return rec.rewardXP, "seen" end
+    local L = questLevel or (rec and rec.level) or 0
+    if L <= 0 then return nil, "unknown" end
+    local est = L <= 20 and (4 * L * L + 20 * L) or (2000 + 170 * (L - 20))
+    return est, "est"
+end
+
+-- Vanilla's fade: full xp up to five levels over the quest, then 80/60/40/20 %, 10 % from ten over.
+local FADE = { [6] = 0.8, [7] = 0.6, [8] = 0.4, [9] = 0.2 }
+function LP:Fade(questLevel, level)
+    if not questLevel or questLevel <= 0 then return 1 end
+    local d = (level or Level()) - questLevel
+    if d <= 5 then return 1 end
+    return FADE[d] or 0.1
+end
+
+-- ---------------------------------------------------------------------------
+-- Candidates: quests you could pick up here, scored
+-- ---------------------------------------------------------------------------
+-- cand = { id, name, level, giver, x, y, dist, xp, src, fade, minutes, yards, kills, score, why (dropped) | elsewhere (map name) }
+function LP:Score(r, mapID, px, py, level)
+    local QDB, RP = FO.QuestDB, FO.Router
+    local q = r.q
+    local c = { id = r.id, name = r.name, level = q.level, giver = r.giver, x = r.x, y = r.y, dist = r.dist or 0, q = q }
+    c.xp, c.src = self:RewardXP(r.id, q.level)
+    c.fade = self:Fade(q.level, level)
+    local gk = RP and RP.GroupKind and RP:GroupKind(r.id, q)
+    if gk then c.why = gk .. " quest" end
+    -- where the work is: nearest objective point from the giver, then the finisher
+    local yards = c.dist
+    local lx, ly = r.x, r.y
+    local obj = q.objectives or {}
+    local nObj = #(obj[1] or {}) + #(obj[2] or {}) + #(obj[3] or {}) + ((type(q.triggerEnd) == "table") and 1 or 0)
+    local here = QDB:ObjectiveTargets(r.id, mapID)
+    if nObj > 0 then
+        if #here == 0 then
+            local any = QDB:ObjectiveTargets(r.id)[1]
+            c.elsewhere = any and U.MapName(any.mapID) or "somewhere unmapped"
+        else
+            local best, bd
+            for _, t in ipairs(here) do local d = Yards(mapID, lx, ly, t.x, t.y) if not bd or d < bd then best, bd = t, d end end
+            yards = yards + bd
+            lx, ly = best.x, best.y
+        end
+    end
+    local fin = QDB:Finishers(r.id, mapID)
+    if #fin > 0 then
+        local bd
+        for _, f in ipairs(fin) do local d = Yards(mapID, lx, ly, f.x, f.y) if not bd or d < bd then bd = d end end
+        yards = yards + bd
+    elseif nObj == 0 then
+        local any = QDB:Finishers(r.id)[1]
+        c.elsewhere = c.elsewhere or (any and U.MapName(any.mapID)) or "somewhere unmapped"
+    end
+    -- kills: 8 per creature objective, 16 per drop objective (half drop), objects 6 at 15 s
+    local XT = FO:GetModule("Grinding.XPTracker")
+    local gap = XT and XT.InterKillGap and XT:InterKillGap() or nil
+    gap = gap or 20
+    c.kills = 8 * #(obj[1] or {}) + 16 * #(obj[3] or {})
+    local seconds = c.kills * gap + 6 * 15 * #(obj[2] or {})
+    c.yards = yards
+    c.minutes = 1 + yards / RUN + seconds / 60
+    c.value = (c.xp or 0) * c.fade
+    c.score = c.value / c.minutes
+    if not c.why and c.fade <= 0.2 then c.why = "gray" end
+    if not c.why and (c.xp or 0) == 0 then c.why = "no reward known" end
+    return c
+end
+
+function LP:Candidates(mapID, px, py)
+    local QDB = FO.QuestDB
+    if not (QDB and QDB.available and mapID) then return {} end
+    local level = Level()
+    local out = {}
+    for _, r in ipairs(QDB:AvailableOnMap(mapID, px, py)) do out[#out + 1] = self:Score(r, mapID, px, py, level) end
+    table.sort(out, function(a, b) return a.score > b.score end)
+    return out
+end
+
+-- ---------------------------------------------------------------------------
+-- Zones: where to go when this map is done
+-- ---------------------------------------------------------------------------
+-- rows = { { mapID, name, n, xp, x, y, giver, yards, score }, ... } best first. Cached five minutes per level.
+function LP:Zones(force)
+    local QDB = FO.QuestDB
+    if not (QDB and QDB.available) then return {} end
+    local level = Level()
+    local z = self.zoneCache
+    if z and z.level == level and not force and GetTime() - z.at < 300 then return z.rows end
+    local s = self.db.settings
+    local inLog = QDB:InLogSet()
+    local pmap, px, py = U.PlayerPosition()
+    local byMap = {}
+    for _, qid in ipairs(QDB:InBand(level, s.zoneBelow, s.zoneAbove, false)) do
+        local q = QDB:Quest(qid)
+        if q and QDB:Available(q, level, inLog) then
+            local xp = self:RewardXP(qid, q.level)
+            local value = (xp or 0) * self:Fade(q.level, level)
+            local seen = {}
+            for _, st in ipairs(QDB:Starters(qid)) do
+                if not seen[st.mapID] then
+                    seen[st.mapID] = true
+                    local row = byMap[st.mapID]
+                    if not row then row = { mapID = st.mapID, name = U.MapName(st.mapID), n = 0, xp = 0 } byMap[st.mapID] = row end
+                    row.n = row.n + 1
+                    row.xp = row.xp + value
+                    local d = pmap and px and U.WorldYards(pmap, px, py, st.mapID, st.x, st.y) or nil
+                    if not row.giver or (d and (not row.yards or d < row.yards)) then row.x, row.y, row.giver, row.yards = st.x, st.y, st.label, d end
+                end
+            end
+        end
+    end
+    local rows = {}
+    for _, row in pairs(byMap) do
+        -- a zone half an hour away is worth half
+        row.score = row.xp / (1 + (row.yards and (row.yards / RUN) / 30 or 1))
+        row.here = row.mapID == pmap
+        rows[#rows + 1] = row
+    end
+    table.sort(rows, function(a, b) if a.score ~= b.score then return a.score > b.score end return a.n > b.n end)
+    self.zoneCache = { level = level, at = GetTime(), rows = rows }
+    return rows
+end
+
+function LP:NextZone()
+    local pmap = U.PlayerPosition()
+    for _, row in ipairs(self:Zones()) do
+        if row.mapID ~= pmap and row.n > 0 then return row end
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Steps
+-- ---------------------------------------------------------------------------
+-- step = { kind = "pickup"|"do"|"turnin"|"away"|"zone", key, mapID, x, y, short, label (with verb), leg,
+--          quests = { [qid] = title }, note, xp, stop (router stop, on-map kinds) }
+local function SortedKeys(t) local k = {} for key in pairs(t or {}) do k[#k + 1] = tostring(key) end table.sort(k) return k end
+
+local function StopKey(st)
+    if st.kind == "objective" then return "do:" .. table.concat(SortedKeys(st.objs), ",") end
+    return st.kind .. ":" .. table.concat(SortedKeys(st.quests), ",")
+end
+
+local VERB = { pickup = "Pick up", ["do"] = "Do", turnin = "Turn in", away = "Pick up", zone = "Go to" }
+
+function LP:StepFromStop(st)
+    local step = { kind = st.kind == "objective" and "do" or st.kind, key = StopKey(st), mapID = st.mapID, x = st.x, y = st.y,
+                   short = st.short, label = st.label, leg = st.leg, quests = st.quests, stop = st, npc = st.npc }
+    if st.kind == "pickup" then
+        local xp, n = 0, 0
+        for qid in pairs(st.quests) do local v = self:RewardXP(qid, FO.QuestDB and FO.QuestDB:Quest(qid) and FO.QuestDB:Quest(qid).level) if v then xp = xp + v n = n + 1 end end
+        step.xp = n > 0 and xp or nil
+    elseif st.kind == "turnin" then
+        local xp, n = 0, 0
+        for qid in pairs(st.quests) do local v = self:RewardXP(qid) if v then xp = xp + v n = n + 1 end end
+        step.xp = n > 0 and xp or nil
+    end
+    return step
+end
+
+-- Build the plan. Returns the plan, or nil and a reason.
+function LP:Plan()
+    local QDB, RP, QT = FO.QuestDB, FO.Router, FO:GetModule("Quest.QuestTracker")
+    local mapID, px, py = U.PlayerPosition()
+    if not (mapID and px) then return nil, "no position" end
+    local s = self.db.settings
+    local hasDB = QDB and QDB.available
+    local level = Level()
+
+    -- 1. candidates
+    local cands = self:Candidates(mapID, px, py)
+    local chosen, leaving, n = {}, {}, 0
+    local best = cands[1] and cands[1].score or 0
+    for _, c in ipairs(cands) do
+        if not c.why then
+            if c.elsewhere then leaving[#leaving + 1] = c
+            elseif n >= (s.maxPickups or 12) then c.why = "enough pickups already"
+            elseif c.score < best * (s.minShare or 0.1) then c.why = "poor xp for the time"
+            else chosen[c.id] = true n = n + 1 end
+        end
+    end
+
+    -- 2. the loop on this map: log quests plus the chosen pickups
+    local steps, loop, offMap, total = {}, nil, {}, 0
+    if RP and RP.Plan then
+        local plan, err, info = RP:Plan({ pickups = hasDB and n > 0, filter = chosen, detached = true })
+        if plan then
+            loop = plan
+            offMap = plan.offMap or {}
+            total = plan.total or 0
+            for _, st in ipairs(plan.stops) do steps[#steps + 1] = self:StepFromStop(st) end
+        elseif info then
+            offMap = info.offMap or {}
+        end
+    end
+
+    -- 3. turn-ins elsewhere, grouped by map
+    local away = {}
+    for _, o in ipairs(offMap) do
+        local rec = QT and QT.db.quests[o.qid]
+        local f = rec and rec.turnin and rec.turnin.mapID and rec.turnin.x and { mapID = rec.turnin.mapID, x = rec.turnin.x, y = rec.turnin.y, label = rec.turnin.npcName }
+        if not f and hasDB then f = QDB:Finishers(o.qid)[1] end
+        if f then
+            local key = "turnin:" .. f.mapID .. ":" .. (f.label or "?")
+            local st = away[key]
+            if not st then
+                st = { kind = "turnin", key = key, mapID = f.mapID, x = f.x, y = f.y, npc = f.label, quests = {}, titles = {}, elsewhere = true }
+                away[key] = st
+                steps[#steps + 1] = st
+            end
+            st.quests[o.qid] = o.title
+            st.titles[#st.titles + 1] = o.title
+        end
+    end
+    for _, st in pairs(away) do
+        table.sort(st.titles)
+        st.short = table.concat(st.titles, ", ") .. " to " .. (st.npc or "?") .. " in " .. U.MapName(st.mapID)
+        st.label = "Turn in " .. st.short
+        local xp, nn = 0, 0
+        for qid in pairs(st.quests) do local v = self:RewardXP(qid) if v then xp = xp + v nn = nn + 1 end end
+        st.xp = nn > 0 and xp or nil
+    end
+
+    -- 4. nothing left here: quests that lead away, then the next zone
+    local dry = (not loop or #loop.stops == 0) and n == 0
+    local zone
+    if dry and hasDB then
+        table.sort(leaving, function(a, b) return a.dist < b.dist end)
+        for _, c in ipairs(leaving) do
+            steps[#steps + 1] = { kind = "away", key = "away:" .. c.id, mapID = mapID, x = c.x, y = c.y, npc = c.giver, quests = { [c.id] = c.name },
+                                  short = c.name .. " from " .. (c.giver or "?"), label = "Pick up " .. c.name, xp = c.xp, note = "leads to " .. c.elsewhere, leg = c.dist }
+        end
+        zone = self:NextZone()
+        if zone then
+            steps[#steps + 1] = { kind = "zone", key = "zone:" .. zone.mapID, mapID = zone.mapID, x = zone.x, y = zone.y, quests = {},
+                                  short = zone.name, label = "Go to " .. zone.name, xp = zone.xp, zone = zone,
+                                  note = string.format("%d quests for level %d, ~%.0f xp; nearest giver %s%s", zone.n, level, zone.xp, zone.giver or "?",
+                                                       zone.yards and string.format(", %.0f yd", zone.yards) or "") }
+        end
+    end
+
+    local xp = 0
+    for _, st in ipairs(steps) do if st.kind == "turnin" and st.xp then xp = xp + st.xp end end
+    for _, c in ipairs(cands) do if chosen[c.id] then xp = xp + (c.xp or 0) * c.fade end end
+    local plan = { steps = steps, mapID = mapID, px = px, py = py, at = GetTime(), cands = cands, chosen = chosen, loop = loop, offMap = offMap, dry = dry, zone = zone,
+                   xp = xp, total = total, level = level, hasDB = hasDB }
+    for i, st in ipairs(steps) do st.num = i end
+    return plan
+end
+
+-- ---------------------------------------------------------------------------
+-- Current step, skips, replanning
+-- ---------------------------------------------------------------------------
+local function Parked(self, key)
+    local t = self.parked[key]
+    if not t then return false end
+    if GetTime() - t > (self.db.settings.parkMinutes or 10) * 60 then self.parked[key] = nil return false end
+    return true
+end
+LP.Parked = Parked
+
+-- The step to do now. The last one pointed at stays current while it is still in the plan, so a
+-- replan while you walk does not flip the arrow between two stops of similar distance.
+function LP:Current()
+    local plan = self.plan
+    if not plan then return nil end
+    if self.currentKey then
+        for _, st in ipairs(plan.steps) do if st.key == self.currentKey and not Parked(self, st.key) then return st end end
+    end
+    for _, st in ipairs(plan.steps) do
+        if not Parked(self, st.key) then self.currentKey = st.key return st end
+    end
+    self.currentKey = nil
+    return nil
+end
+
+-- Steps after the current one, in plan order, skipped ones left out
+function LP:Upcoming(limit)
+    local out, cur = {}, self:Current()
+    if not self.plan then return out end
+    for _, st in ipairs(self.plan.steps) do
+        if st ~= cur and not Parked(self, st.key) then out[#out + 1] = st if limit and #out >= limit then break end end
+    end
+    return out
+end
+
+-- Rebuild the plan. Returns true when the current step changed. FO_GUIDE_PLANNED fires when the
+-- list of steps differs from the last plan (the map overlay redraws on it).
+function LP:Replan(reason)
+    local before = self:Current()
+    local plan, err = self:Plan()
+    self.plan = plan
+    self.err = err
+    local after = self:Current()
+    local changed = (before and before.key) ~= (after and after.key)
+    local keys = {}
+    for _, st in ipairs(plan and plan.steps or {}) do keys[#keys + 1] = st.key end
+    local sig = (plan and plan.mapID or 0) .. "|" .. table.concat(keys, "|")
+    if sig ~= self.lastSig then self.lastSig = sig FO:Fire("FO_GUIDE_PLANNED", plan) end
+    return changed, after
+end
+
+function LP:Skip()
+    local st = self:Current()
+    if not st then return nil end
+    self.parked[st.key] = GetTime()
+    self.skipOrder[#self.skipOrder + 1] = st.key
+    self.currentKey = nil
+    return st
+end
+
+function LP:Back()
+    local key = table.remove(self.skipOrder)
+    if not key then return nil end
+    self.parked[key] = nil
+    self.currentKey = key
+    return self:Current()
+end
+
+function LP:Reset()
+    self.parked, self.skipOrder, self.currentKey, self.zoneCache = {}, {}, nil, nil
+    if FO.QuestDB and FO.QuestDB.InvalidateScan then FO.QuestDB:InvalidateScan() end
+end
+
+-- ---------------------------------------------------------------------------
+-- Text
+-- ---------------------------------------------------------------------------
+local function Gold(plain, s) return plain and s or ("|cffffd100" .. s .. "|r") end
+
+function LP:StepText(st, plain)
+    local coords = st.x and string.format(" (%.1f, %.1f)", st.x * 100, st.y * 100) or ""
+    if st.kind == "pickup" or st.kind == "away" then
+        local titles = {}
+        for _, t in pairs(st.quests) do titles[#titles + 1] = t end
+        table.sort(titles)
+        local what = #titles > 1 and string.format("%d quests", #titles) or (titles[1] or "?")
+        return string.format("Pick up %s from %s%s", Gold(plain, what), st.npc or "?", coords)
+    elseif st.kind == "do" then
+        return "Do " .. Gold(plain, st.short or "?")
+    elseif st.kind == "turnin" then
+        local titles = {}
+        for _, t in pairs(st.quests) do titles[#titles + 1] = t end
+        table.sort(titles)
+        local what = #titles > 1 and string.format("%d quests", #titles) or (titles[1] or "?")
+        return string.format("Turn in %s to %s%s%s", Gold(plain, what), st.npc or "?", st.elsewhere and (" in " .. U.MapName(st.mapID)) or "", coords)
+    elseif st.kind == "zone" then
+        return "Go to " .. Gold(plain, st.short or "?")
+    end
+    return st.label or "?"
+end
+
+-- Short label for the direction arrow
+function LP:ArrowLabel(st)
+    if st.kind == "pickup" or st.kind == "away" then return "Pick up: " .. (st.npc or "?")
+    elseif st.kind == "turnin" then return "Turn in: " .. (st.npc or "?")
+    elseif st.kind == "zone" then return "Go to: " .. (st.short or "?") end
+    return st.short or st.label or "?"
+end
+
+-- The second line under a step: what it pays, how far, what is in it
+function LP:StepDetail(st)
+    local parts = {}
+    if st.xp then parts[#parts + 1] = string.format("~%.0f xp", st.xp) end
+    if st.leg and st.leg > 0 then parts[#parts + 1] = string.format("%.0f yd", st.leg) end
+    if (st.kind == "pickup" or st.kind == "turnin") and U.Count(st.quests) > 1 then
+        local titles = {}
+        for _, t in pairs(st.quests) do titles[#titles + 1] = t end
+        table.sort(titles)
+        parts[#parts + 1] = U.Trunc(table.concat(titles, ", "), 60)
+    end
+    if st.kind == "do" then
+        local G = FO.Guide
+        local lines = {}
+        for qid in pairs(st.quests) do
+            local p = G and G.Progress and G:Progress({ "C", qid })
+            if p then lines[#lines + 1] = p end
+        end
+        if #lines > 0 then parts[#parts + 1] = U.Trunc(table.concat(lines, "; "), 70) end
+    end
+    if st.note then parts[#parts + 1] = st.note end
+    return #parts > 0 and table.concat(parts, "  ") or nil
+end
+
+-- Lines for the guide window and the HUD Guide tab
+function LP:Lines()
+    local out = {}
+    local plan = self.plan
+    if not plan then
+        out[1] = "|cffaaaaaaLive route|r  " .. (self.err or "no plan yet") .. ". /fo guide sync retries."
+        return out
+    end
+    local cur = self:Current()
+    local n = #plan.steps
+    out[#out + 1] = string.format("|cffaaaaaaLive route, %s|r  %d steps, ~%.0f xp%s%s", U.MapName(plan.mapID), n, plan.xp or 0,
+        plan.total > 0 and string.format(", %.0f yd", plan.total) or "", plan.hasDB and "" or "  |cffff8040no QuestieDB: log only|r")
+    if not cur then
+        out[#out + 1] = n > 0 and "Everything here is skipped. Back brings a step back." or (plan.dry and "Nothing on offer here and no zone to suggest. /fo guide zones." or "Nothing to do here yet.")
+        return out
+    end
+    out[#out + 1] = self:StepText(cur)
+    local d = self:StepDetail(cur)
+    if d then out[#out + 1] = "|cffaaaaaa" .. d .. "|r" end
+    for _, st in ipairs(self:Upcoming(3)) do out[#out + 1] = "|cff808080next: " .. self:StepText(st, true) .. "|r" end
+    return out
+end
+
+-- The whole plan to chat
+function LP:Print()
+    local plan = self.plan
+    if not plan then print("live route: %s", self.err or "no plan") return end
+    print("Live route on %s at level %d: %d steps, ~%.0f xp%s", U.MapName(plan.mapID), plan.level, #plan.steps, plan.xp or 0,
+          plan.total > 0 and string.format(", ~%.0f yd on this map", plan.total) or "")
+    local cur = self:Current()
+    for _, st in ipairs(plan.steps) do
+        local mark = (cur and cur.key == st.key) and "|cffffd100>|r" or (Parked(self, st.key) and "|cff888888-|r" or " ")
+        local d = self:StepDetail(st)
+        print("%s%2d. %s%s", mark, st.num, self:StepText(st, true), d and ("  |cffaaaaaa" .. d .. "|r") or "")
+    end
+    local dropped = {}
+    for _, c in ipairs(plan.cands) do if c.why then dropped[#dropped + 1] = string.format("%s (%s)", c.name, c.why) end end
+    if #dropped > 0 then print("  left out: %s", table.concat(dropped, ", ")) end
+    if not plan.hasDB then print("  QuestieDB is not installed: only your log is routed. Install it for pickups and zone suggestions.") end
+end
+
+-- Why the current step, and how every candidate scored
+function LP:Why()
+    local plan = self.plan
+    if not plan then print("live route: %s", self.err or "no plan") return end
+    local cur = self:Current()
+    if cur then
+        print("now: %s%s", self:StepText(cur, true), cur.leg and string.format(" (%.0f yd)", cur.leg) or "")
+        if cur.kind == "do" or cur.kind == "pickup" or cur.kind == "turnin" and not cur.elsewhere then
+            print("  nearest stop of the loop that is ready: objectives come before their turn-in, pickups before their objectives.")
+        elseif cur.kind == "turnin" then print("  the loop here is done; this turn-in is on another map.")
+        elseif cur.kind == "away" then print("  nothing left on this map; this quest continues elsewhere, so take it before you go.")
+        elseif cur.kind == "zone" then print("  nothing left on this map; this zone has the most xp on offer for your level.") end
+    else print("no current step.") end
+    if #plan.cands == 0 then print("  no quests to pick up on this map%s.", plan.hasDB and "" or " (QuestieDB not installed)") return end
+    print("  pickups on this map, best xp per minute first (level, reward, estimated minutes):")
+    for i, c in ipairs(plan.cands) do
+        if i > 15 then print("  ... %d more", #plan.cands - 15) break end
+        local verdict = c.why and ("|cff888888" .. c.why .. "|r") or c.elsewhere and ("|cffaaaaaaleads to " .. c.elsewhere .. "|r") or "|cff80ff80chosen|r"
+        print("  %-30s L%-2d %6s xp %4.0f min %5.0f/min  %s", U.Trunc(c.name, 30), c.level,
+              c.xp and string.format("%s%.0f", c.src == "est" and "~" or "", c.xp) or "?", c.minutes, c.score, verdict)
+    end
+end
+
+function LP:PrintZones()
+    local rows = self:Zones(true)
+    if #rows == 0 then print("zones: nothing on offer for level %d%s.", Level(), (FO.QuestDB and FO.QuestDB.available) and "" or " (QuestieDB not installed)") return end
+    print("Zones with quests for level %d (quests, xp on offer, distance; nearer counts for more):", Level())
+    for i, r in ipairs(rows) do
+        if i > 10 then break end
+        print("  %-24s %3d quests  ~%6.0f xp  %s%s", U.Trunc(r.name, 24), r.n, r.xp, r.yards and string.format("%.0f yd", r.yards) or "far", r.here and "  |cff80ff80(here)|r" or "")
+    end
+end
+
+LP.messages = {
+    FO_QUEST_TURNED_IN = function(self) self.zoneCache = nil end,
+}

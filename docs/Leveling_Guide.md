@@ -1,10 +1,23 @@
 # Leveling guide and direction arrow
 
-`/fo guide` is a step-by-step leveling route in the style of Wisp or RestedXP: accept this quest, do it, turn it in, go here, set your hearth, train, reach a level. The window follows you; the arrow at the top of the screen points at the current step. Built 2026-11-04 for launch.
+`/fo guide` is the leveling guide window: what to do next, with the arrow at the top of the screen pointing at it. It has two sources of steps. The **live route** (the default when QuestieDB is installed, added 2026-11-09) builds the next steps from the quests you actually have and the ones on offer where you stand. The **preset routes** (`/fo guide use <n>`) are hand-written step-by-step routes in the style of Wisp or RestedXP: accept this quest, do it, turn it in, go here, set your hearth, train, reach a level.
 
-## Using it
+## The live route
 
-- The guide picks a route for your faction and race on login when one fits your level. `/fo guide list` shows every route, `/fo guide use <n>` picks one by hand.
+Every quest log change rebuilds the plan (`Quest/LevelPlanner.lua`):
+
+1. **Candidates.** Every quest you could accept on this map (QuestieDB's givers, your level window) is scored by expected xp per minute. The reward is the client's own number when the quest is in your log, else what a character of yours earned from it before, else a rough vanilla curve by quest level (about 4L²+20L to level 20, then ~170 more per level, shown with a `~`). It fades the way the game fades it as the quest turns gray (80/60/40/20 % at six to nine levels over, 10 % from ten). Against that: running from the giver to the nearest objective spot and on to the finisher at about 7 yards a second, the kills it will take at your measured pace (8 per creature objective, 16 per drop objective until measured), a minute of talking. Group, dungeon and raid quests are left out, as are gray ones and quests worth less than a tenth of the best on offer per minute; the planner takes up to twelve pickups at a time (`/fo guide pickups <n>`).
+2. **The loop.** The quest router (`/fo route`) orders the chosen pickups together with your log's objective patches and turn-ins: nearest first under the rules that objectives come before their turn-in and pickups before their objectives, then 2-opt. Pickups and turn-ins at the same NPC are one step.
+3. **Elsewhere.** Turn-ins on other maps follow the loop, grouped by NPC, and the arrow points across maps at them.
+4. **Leaving.** When the map has nothing left, quests that lead away (objectives or finisher on another map) are picked up last, then a `Go to <zone>` step names the map with the most xp on offer for your level, counting nearer maps for more (a zone half an hour away is worth half). `/fo guide zones` shows that ranking any time.
+
+The window shows the current step, what it pays and how far it is, then the next three. **Skip** parks a step for ten minutes (it comes back if still needed), **Back** unparks the last one. The arrow holds an objective patch as "here:" once you reach it and moves on when the objectives tick off; at an NPC it keeps pointing until the quest log changes. **Replan** (`/fo guide sync`) rebuilds from scratch, `/fo guide plan` prints every step with what was left out and why, `/fo guide why` prints every candidate's level, reward, estimated minutes and verdict. The numbered stops of the loop show on the world map like the router's. Progress needs nothing saved: the plan is a function of your log, your flags and where you stand.
+
+Without QuestieDB the live route still orders your quest log; pickups and zone suggestions need the database. The reward estimate and the kill counts for quests not yet in your log are coarse by design, and the router's limits apply: patches come from spawn data, not live mobs.
+
+## Using a preset route
+
+- `/fo guide list` shows every route (the live route is entry 0), `/fo guide use <n>` picks one by hand, `/fo guide auto` returns to the live route. Without QuestieDB the guide picks a preset for your faction and race on login when one fits your level.
 - Quest steps complete themselves from your quest log: accepting moves to the objectives, finishing them moves to the turn-in, turning in moves on. Travel steps complete when the arrow arrives. Train, hearth and note steps complete when you do them (training is detected when you close a trainer at the right level, the hearth from your bind location) or when you press Skip.
 - Steps for another class are hidden. A step you cannot do yet says why ("needs level 6", "not in your log") and waits for Skip rather than guessing.
 - Buttons: Back, Skip, Arrow (re-point), Hide. Same buttons on the HUD's Guide tab. Key bindings: "Toggle leveling guide window" and "Leveling guide: skip step".

@@ -184,6 +184,22 @@ function U.YardsBetween(mapID, x1, y1, x2, y2)
     return math.sqrt(dx * dx + dy * dy)
 end
 
+-- Yards between two points that may sit on different maps, through the client's world-space
+-- conversion; nil when the client cannot place both on one continent.
+function U.WorldYards(m1, x1, y1, m2, x2, y2)
+    if not (m1 and m2 and x1 and y1 and x2 and y2) then return nil end
+    if m1 == m2 then return U.YardsBetween(m1, x1, y1, x2, y2) end
+    if not (C_Map and C_Map.GetWorldPosFromMapPos and CreateVector2D) then return nil end
+    local ok1, ia, pa = pcall(C_Map.GetWorldPosFromMapPos, m1, CreateVector2D(x1, y1))
+    local ok2, ib, pb = pcall(C_Map.GetWorldPosFromMapPos, m2, CreateVector2D(x2, y2))
+    if not (ok1 and ok2 and pa and pb) or ia ~= ib then return nil end
+    local ax, ay = pa:GetXY()
+    local bx, by = pb:GetXY()
+    ax, ay, bx, by = U.Num(ax), U.Num(ay), U.Num(bx), U.Num(by)
+    if not (ax and ay and bx and by) then return nil end
+    return math.sqrt((ax - bx) ^ 2 + (ay - by) ^ 2)
+end
+
 function U.MapName(mapID)
     local info = mapID and C_Map.GetMapInfo and C_Map.GetMapInfo(mapID)
     return info and U.Str(info.name) or tostring(mapID)
