@@ -1093,6 +1093,45 @@ SlashCmdList.FOREVEROPTIMIZER("guide sync")
 check(#LPm.plan.steps == 5 and LPm.plan.steps[lidx("turnin", 101)] ~= nil, "the plan is back to five steps without the chain quests")
 SlashCmdList.FOREVEROPTIMIZER("guide plan") check(outHas("Live route on") and outHas("left out: Group Thing (group quest)"), "/fo guide plan prints the steps and what was left out")
 SlashCmdList.FOREVEROPTIMIZER("guide list") check(outHas("0. Live route") and outHas("(active)"), "/fo guide list shows the live route as active")
+-- over the border: the player at (0.40, 0.50) on 1434 is world (-2000, -2400); a giver at (0.45, 0.55) on 1426 is (-2200, -2700), 361 yards away,
+-- Far Away at (0.10, 0.10) on 1426 is 2408 yards away. Only the near giver's quest is a candidate, scored against 1426 with the world distance
+S.qdb.quests[230] = { name = "Near Border", questLevel = 23, requiredLevel = 20, startedBy = { { 2510 } }, finishedBy = { { 2510 } }, objectives = {} }
+S.qdb.quests[231] = { name = "Far Border", questLevel = 23, requiredLevel = 20, startedBy = { { 2499 } }, finishedBy = { { 2499 } }, objectives = {} }
+S.qdb.npcs[2510] = { name = "Border Giver", spawns = { [1] = { { 45.0, 55.0 } } } }
+FO.QuestDB:Forget(230) FO.QuestDB:Forget(231) FO.QuestDB:InvalidateScan()
+check(LPm.db.settings.nearYards == 1500, "nearYards defaults to 1500")
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+lplan = LPm.plan
+local lnb = LPm:Neighbours(1434, 0.40, 0.50)
+check(#lnb == 1 and lnb[1] == 1426, "1426 is a neighbour: its nearest giver is within 1500 yards of the player")
+local lnear, lfar for _, c in ipairs(lplan.cands) do if c.id == 230 then lnear = c elseif c.id == 231 then lfar = c end end
+check(lnear and lnear.map == 1426 and math.abs(lnear.dist - math.sqrt(130000)) < 0.01 and lnear.yards == lnear.dist and math.abs(lnear.minutes - (1 + lnear.dist / 420)) < 1e-9 and lplan.chosen[230] and not lfar,
+      "the near giver's quest is a candidate with its map and world distance and is chosen; the far one is not (" .. tostring(lnear and lnear.dist) .. " yd)")
+lkinds = {} for _, st in ipairs(lplan.steps) do lkinds[#lkinds + 1] = st.kind end
+local lborder = lplan.steps[6]
+check(#lplan.steps == 6 and lborder.kind == "pickup" and lborder.border and lborder.key == "pickup:1426:Border Giver" and lborder.mapID == 1426 and lborder.x == 0.45 and lborder.y == 0.55 and lborder.npc == "Border Giver"
+      and lborder.quests[230] == "Near Border" and lborder.xp == 2510 and math.abs(lborder.leg - lnear.dist) < 1e-9 and not lplan.dry,
+      "the border pickup is the planner's own step after the loop (" .. table.concat(lkinds, ",") .. ")")
+check(LPm:StepText(lborder, true) == "Pick up Near Border from Border Giver in Stranglethorn Vale (45.0, 55.0)" and LPm:ArrowLabel(lborder) == "Pick up: Border Giver" and lborder.note == "over the border in Stranglethorn Vale"
+      and (LPm:StepDetail(lborder) or ""):find("over the border in Stranglethorn Vale", 1, true) ~= nil,
+      "border step text, arrow label and note (" .. LPm:StepText(lborder, true) .. ")")
+SlashCmdList.FOREVEROPTIMIZER("guide plan") check(outHas("6. Pick up Near Border from Border Giver in Stranglethorn Vale"), "/fo guide plan prints the border step")
+SlashCmdList.FOREVEROPTIMIZER("guide why") check(outHas("Near Border [Stranglethorn Vale]") and outHas("over the border [map]"), "/fo guide why tags border candidates with their map")
+LPm.currentKey = lborder.key
+SlashCmdList.FOREVEROPTIMIZER("guide why") check(outHas("over the border in Stranglethorn Vale, 361 yards from you"), "/fo guide why explains the border step")
+LPm.currentKey = nil
+SlashCmdList.FOREVEROPTIMIZER("guide near") check(outHas("(now 1500)"), "/fo guide near shows the radius")
+SlashCmdList.FOREVEROPTIMIZER("guide near off")
+check(LPm.db.settings.nearYards == 0 and #LPm.plan.steps == 5 and not LPm.plan.chosen[230] and #LPm:Neighbours(1434, 0.40, 0.50) == 0 and outHas("this map only"), "/fo guide near off removes the border step")
+SlashCmdList.FOREVEROPTIMIZER("guide near 1500")
+check(LPm.db.settings.nearYards == 1500 and #LPm.plan.steps == 6 and LPm.plan.steps[6].key == "pickup:1426:Border Giver" and outHas("within 1500 yards"), "/fo guide near 1500 restores it")
+SlashCmdList.FOREVEROPTIMIZER("guide near 300")
+check(LPm.db.settings.nearYards == 300 and #LPm.plan.steps == 5, "a radius short of the giver leaves it out")
+SlashCmdList.FOREVEROPTIMIZER("guide near 1500")
+S.qdb.quests[230] = nil S.qdb.quests[231] = nil S.qdb.npcs[2510] = nil
+FO.QuestDB:Forget(230) FO.QuestDB:Forget(231) FO.QuestDB:InvalidateScan() LPm.zoneCache = nil
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+check(#LPm.plan.steps == 5 and LPm.plan.steps[5].kind == "turnin", "the plan is back to five steps without the border quests")
 -- training: a hunter trainer 72 yards from Kebok's turn-in, the character level 23 and last trained at 20, puts "train:22" right after that stop
 S.qdb.npcs[3000] = { name = "Jen'shan", subName = "Hunter Trainer", npcFlags = 48, spawns = { [33] = { { 41.0, 61.0 } } } }
 S.qdb.npcs[3001] = { name = "Nartok", subName = "Warlock Trainer", npcFlags = 48, spawns = { [33] = { { 41.0, 60.0 } } } }
@@ -1176,6 +1215,8 @@ LPm.leaveMemo = nil
 SlashCmdList.FOREVEROPTIMIZER("guide sync")
 check(#LPm.plan.steps == 5 and LPm.plan.leave == nil, "the plan is back to five steps without the far quests")
 -- another map with nothing to pick up: turn-ins elsewhere, then the zone with the most xp on offer, then the hearth at that zone's inn
+-- (Nimboya stands 1480 yards over the border from here, so the border radius is pulled in to keep the map dry for these checks)
+LPm.db.settings.nearYards = 1000
 S.pos.map = 1426
 GD:Refresh("tick")
 lplan = LPm.plan
@@ -1244,6 +1285,7 @@ check(lplan.zone and lplan.zone.via == "walk" and lplan.zone.fm == nil and math.
       "without flight masters the row walks and no fly step appears (" .. table.concat(lkinds, ",") .. ")")
 SlashCmdList.FOREVEROPTIMIZER("guide zones") check(outHas("min on foot"), "/fo guide zones says on foot")
 S.pos.map = 1434
+LPm.db.settings.nearYards = 1500
 S.qdb.npcs[3000] = nil S.qdb.npcs[3001] = nil S.qdb.npcs[3002] = nil FO.QuestDB:InvalidateServices()
 LPm:CharState().trainedAt = nil
 S.qdb.quests[207] = nil FO.QuestDB:Forget(207) FO.QuestDB:InvalidateScan()

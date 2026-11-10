@@ -13,7 +13,9 @@ local print = FO:Printer("Quest")
 --               from giver to objectives to finisher and the kills it needs
 --   loop        the quest router orders the chosen pickups with your log's
 --               objective patches and turn-ins: nearest first, then 2-opt
---   chains      a turn-in that unlocks a follow-up at the same NPC (or within a
+--   border      givers on neighbouring maps within nearYards of you compete in
+--               the same ranking; the chosen ones are pickup steps after the loop
+--   chains     a turn-in that unlocks a follow-up at the same NPC (or within a
 --               hundred yards) is worth the follow-up too: "then: X continues here"
 --   training    a new even level with your class trainer near the loop puts a
 --               Train step after the stop nearest to the trainer
@@ -32,7 +34,7 @@ local print = FO:Printer("Quest")
 -- ===========================================================================
 local LP = FO:NewModule("Quest.LevelPlanner", {
     account = "planner",
-    defaults = { settings = { maxPickups = 12, minShare = 0.1, parkMinutes = 10, zoneBelow = 5, zoneAbove = 3, leaveMargin = 1.5 }, chars = {} },
+    defaults = { settings = { maxPickups = 12, minShare = 0.1, parkMinutes = 10, zoneBelow = 5, zoneAbove = 3, leaveMargin = 1.5, nearYards = 1500 }, chars = {} },
 })
 FO.Planner = LP
 LP.plan = nil          -- { steps, mapID, at, cands, loop, offMap, dry, zone, leave, xp, total }
@@ -283,7 +285,8 @@ end
 -- Candidates: quests you could pick up here, scored
 -- ---------------------------------------------------------------------------
 -- cand = { id, name, level, giver, x, y, dist, xp, src, fade, minutes, yards, objs, kills, chain, chainXP, value, score,
---          why (dropped) | elsewhere (map name) }. value is the faded reward plus what the chain continues with at the finisher.
+--          why (dropped) | elsewhere (map name), map (a neighbouring map when the giver is over the border; dist is then
+--          world yards from you) }. value is the faded reward plus what the chain continues with at the finisher.
 function LP:Score(r, mapID, px, py, level)
     local QDB, RP = FO.QuestDB, FO.Router
     local q = r.q
@@ -341,13 +344,58 @@ function LP:Score(r, mapID, px, py, level)
     return c
 end
 
+-- The candidates here and over the border, best score first
 function LP:Candidates(mapID, px, py)
     local QDB = FO.QuestDB
     if not (QDB and QDB.available and mapID) then return {} end
     local level = Level()
-    local out = {}
-    for _, r in ipairs(QDB:AvailableOnMap(mapID, px, py)) do out[#out + 1] = self:Score(r, mapID, px, py, level) end
+    local out, here = {}, {}
+    for _, r in ipairs(QDB:AvailableOnMap(mapID, px, py)) do out[#out + 1] = self:Score(r, mapID, px, py, level) here[r.id] = true end
+    for _, c in ipairs(self:BorderCandidates(mapID, px, py, here)) do out[#out + 1] = c end
     table.sort(out, function(a, b) return a.score > b.score end)
+    return out
+end
+
+-- ---------------------------------------------------------------------------
+-- Over the border: givers on neighbouring maps
+-- ---------------------------------------------------------------------------
+-- A neighbouring map is any other map with quests on offer for your level (the zone ranking's rows,
+-- cached five minutes) whose nearest giver stands within nearYards of you by the client's world-space
+-- conversion (nil across continents, so never a neighbour). Its givers within that radius are scored
+-- like the ones here, against their own map (objectives and finisher looked up there), with the walk
+-- from you to the giver as the first leg; c.map names the map and c.dist is the world distance. The
+-- router never sees them: the chosen ones become pickup steps of the planner's own after the loop.
+-- /fo guide near <yards|off> sets the radius.
+function LP:Neighbours(mapID, px, py)
+    local near = self.db.settings.nearYards or 0
+    if near <= 0 or not (mapID and px and py) then return {} end
+    local out = {}
+    for _, row in ipairs(self:Zones()) do
+        if row.mapID ~= mapID and row.n > 0 and row.x then
+            local d = U.WorldYards(mapID, px, py, row.mapID, row.x, row.y)
+            if d and d <= near then out[#out + 1] = row.mapID end
+        end
+    end
+    return out
+end
+
+-- skip = { [qid] = true }: quests already offered on this map (a giver on both maps counts here)
+function LP:BorderCandidates(mapID, px, py, skip)
+    local QDB = FO.QuestDB
+    if not (QDB and QDB.available) then return {} end
+    local near = self.db.settings.nearYards or 0
+    local level = Level()
+    local out = {}
+    for _, m in ipairs(self:Neighbours(mapID, px, py)) do
+        for _, r in ipairs(QDB:AvailableOnMap(m, nil)) do
+            local d = not (skip and skip[r.id]) and U.WorldYards(mapID, px, py, m, r.x, r.y) or nil
+            if d and d <= near then
+                local c = self:Score({ q = r.q, id = r.id, name = r.name, level = r.level, x = r.x, y = r.y, giver = r.giver, kind = r.kind, dist = d }, m, nil, nil, level)
+                c.map = m
+                out[#out + 1] = c
+            end
+        end
+    end
     return out
 end
 
@@ -574,6 +622,7 @@ end
 -- step = { kind = "pickup"|"do"|"turnin"|"away"|"fly"|"zone"|"train"|"hearth"|"leave", key, mapID, x, y, short, label (with verb), leg,
 --          quests = { [qid] = title }, note, xp, stop (router stop, on-map kinds),
 --          chain = { { id, name, xp, giver, same }, ... } and chainXP on a turn-in that unlocks follow-ups here,
+--          border = true on a pickup over the border (mapID is the neighbouring map, leg the world yards from you),
 --          with = the leave step's key on the travel steps that go with it (Skip and Back move them together) }
 local function SortedKeys(t) local k = {} for key in pairs(t or {}) do k[#k + 1] = tostring(key) end table.sort(k) return k end
 
@@ -700,7 +749,7 @@ function LP:Plan()
     local best = cands[1] and cands[1].score or 0
     for _, c in ipairs(cands) do
         if not c.why then
-            if c.elsewhere then leaving[#leaving + 1] = c
+            if c.elsewhere then if not c.map then leaving[#leaving + 1] = c end
             elseif n >= (s.maxPickups or 12) then c.why = "enough pickups already"
             elseif c.score < best * (s.minShare or 0.1) then c.why = "poor xp for the time"
             else chosen[c.id] = true n = n + 1 end
@@ -724,6 +773,32 @@ function LP:Plan()
     -- 3. a new even level with a trainer near the loop: train when you pass by
     local train, after = self:TrainStep(mapID, steps, px, py)
     if train then table.insert(steps, after + 1, train) end
+
+    -- 3b. pickups over the border: the chosen candidates on neighbouring maps, one step per giver, nearest first
+    local border, byGiver = {}, {}
+    for _, c in ipairs(cands) do
+        if c.map and chosen[c.id] then
+            local key = "pickup:" .. c.map .. ":" .. (c.giver or "?")
+            local st = byGiver[key]
+            if not st then
+                st = { kind = "pickup", key = key, mapID = c.map, x = c.x, y = c.y, npc = c.giver, quests = {}, titles = {}, border = true, leg = c.dist,
+                       note = "over the border in " .. U.MapName(c.map) }
+                byGiver[key] = st
+                border[#border + 1] = st
+            end
+            st.quests[c.id] = c.name
+            st.titles[#st.titles + 1] = c.name
+            if c.xp then st.xp = (st.xp or 0) + c.xp end
+            if c.dist < st.leg then st.leg, st.x, st.y = c.dist, c.x, c.y end
+        end
+    end
+    table.sort(border, function(a, b) return a.leg < b.leg end)
+    for _, st in ipairs(border) do
+        table.sort(st.titles)
+        st.short = table.concat(st.titles, ", ") .. " from " .. (st.npc or "?")
+        st.label = "Pick up " .. st.short
+        steps[#steps + 1] = st
+    end
 
     -- 4. turn-ins elsewhere, grouped by map
     local away = {}
@@ -893,7 +968,7 @@ function LP:StepText(st, plain)
         for _, t in pairs(st.quests) do titles[#titles + 1] = t end
         table.sort(titles)
         local what = #titles > 1 and string.format("%d quests", #titles) or (titles[1] or "?")
-        return string.format("Pick up %s from %s%s", Gold(plain, what), st.npc or "?", coords)
+        return string.format("Pick up %s from %s%s%s", Gold(plain, what), st.npc or "?", st.border and (" in " .. U.MapName(st.mapID)) or "", coords)
     elseif st.kind == "do" then
         return "Do " .. Gold(plain, st.short or "?")
     elseif st.kind == "turnin" then
@@ -1003,7 +1078,10 @@ function LP:Why()
     local cur = self:Current()
     if cur then
         print("now: %s%s", self:StepText(cur, true), cur.leg and string.format(" (%.0f yd)", cur.leg) or "")
-        if cur.kind == "do" or cur.kind == "pickup" or cur.kind == "turnin" and not cur.elsewhere then
+        if cur.kind == "pickup" and cur.border then
+            print("  this giver stands over the border in %s, %.0f yards from you; the quest pays well enough per minute to fetch from here (/fo guide near <yards|off> sets the radius, now %.0f).",
+                  U.MapName(cur.mapID), cur.leg or 0, self.db.settings.nearYards or 0)
+        elseif cur.kind == "do" or cur.kind == "pickup" or cur.kind == "turnin" and not cur.elsewhere then
             print("  nearest stop of the loop that is ready: objectives come before their turn-in, pickups before their objectives.")
         elseif cur.kind == "turnin" then print("  the loop here is done; this turn-in is on another map.")
         elseif cur.kind == "away" then print("  nothing left on this map; this quest continues elsewhere, so take it before you go.")
@@ -1034,11 +1112,14 @@ function LP:Why()
         end
     else print("no current step.") end
     if #plan.cands == 0 then print("  no quests to pick up on this map%s.", plan.hasDB and "" or " (QuestieDB not installed)") return end
-    print("  pickups on this map, best xp per minute first (level, reward, estimated minutes):")
+    local anyBorder = false
+    for _, c in ipairs(plan.cands) do if c.map then anyBorder = true break end end
+    print("  pickups on this map%s, best xp per minute first (level, reward, estimated minutes):", anyBorder and " and over the border [map]" or "")
     for i, c in ipairs(plan.cands) do
         if i > 15 then print("  ... %d more", #plan.cands - 15) break end
         local verdict = c.why and ("|cff888888" .. c.why .. "|r") or c.elsewhere and ("|cffaaaaaaleads to " .. c.elsewhere .. "|r") or "|cff80ff80chosen|r"
-        print("  %-30s L%-2d %6s xp %4.0f min %5.0f/min  %s%s", U.Trunc(c.name, 30), c.level,
+        local name = U.Trunc(c.name, 30) .. (c.map and (" [" .. U.MapName(c.map) .. "]") or "")
+        print("  %-30s L%-2d %6s xp %4.0f min %5.0f/min  %s%s", name, c.level,
               c.xp and string.format("%s%.0f", c.src == "est" and "~" or "", c.xp) or "?", c.minutes, c.score, verdict, (c.chainXP or 0) > 0 and " |cffaaaaaa+ chain|r" or "")
         local arith = self:ObjectiveText(c.objs)
         if arith then print("    %s", arith) end
