@@ -1032,6 +1032,24 @@ check(LPm:Current() and LPm:Current().key ~= lcur.key and LPm.parked[lcur.key] a
 SlashCmdList.FOREVEROPTIMIZER("guide back")
 check(LPm:Current() and LPm:Current().key == lcur.key and not LPm.parked[lcur.key], "back unparks it")
 SlashCmdList.FOREVEROPTIMIZER("guide why") check(outHas("Welcome to the Jungle") and outHas("chosen") and outHas("group quest"), "/fo guide why scores every pickup with a verdict")
+check(lgroup.objs and #lgroup.objs == 1 and lgroup.objs[1].kind == "kill" and lgroup.objs[1].count == 8 and lgroup.objs[1].source == "default" and lgroup.kills == 8, "a kill objective with no text or history costs the default 8 kills")
+-- objective counts: the recorded log by name, else the text; quest 101 is in the log with 12 ears required
+local lobjs = LPm:Objectives(101, FO.QuestDB:Quest(101))
+local lear, lwar for _, o in ipairs(lobjs) do if o.kind == "drop" then lear = o elseif o.kind == "kill" then lwar = o end end
+check(lear and lear.count == 12 and lear.idx == 1 and lwar and lwar.count == 12 and lwar.source == "text", "counts from the recorded log by name, the text's first number for the rest (" .. tostring(lear and lear.source) .. ")")
+-- a candidate with a count in its objectives text and a drop rate seen on another character
+S.qdb.quests[208] = { name = "Tiger Fangs", questLevel = 24, requiredLevel = 22, startedBy = { { 2497 } }, finishedBy = { { 2497 } }, objectives = { nil, nil, { { 4107, "Tiger Fang" } } }, objectivesText = { "Bring 12 Tiger Fangs to Nimboya" } }
+S.qdb.items[4107] = { name = "Tiger Fang", npcDrops = { 580 } }
+QE.db.history["208/1"] = { kills = 25, items = 10, text = "Tiger Fang" }
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+local lfang for _, c in ipairs(LPm.plan.cands) do if c.id == 208 then lfang = c end end
+check(lfang and #lfang.objs == 1 and lfang.objs[1].count == 12 and math.abs(lfang.objs[1].rate - 0.4) < 1e-9 and math.abs(lfang.kills - 30) < 1e-9 and lfang.objs[1].source == "seen",
+      "candidate costed from the text count and the seen drop rate (" .. tostring(lfang and lfang.kills) .. " kills)")
+SlashCmdList.FOREVEROPTIMIZER("guide why") check(outHas("Tiger Fang: 12 at 40 % = 30 kills (seen)"), "/fo guide why shows the arithmetic")
+QE.db.history["208/1"] = nil
+S.qdb.quests[208] = nil S.qdb.items[4107] = nil FO.QuestDB:Forget(208) FO.QuestDB:InvalidateScan()
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+check(#LPm.plan.steps == 5, "the plan is back to five steps without the fang quest")
 SlashCmdList.FOREVEROPTIMIZER("guide plan") check(outHas("Live route on") and outHas("left out: Group Thing (group quest)"), "/fo guide plan prints the steps and what was left out")
 SlashCmdList.FOREVEROPTIMIZER("guide list") check(outHas("0. Live route") and outHas("(active)"), "/fo guide list shows the live route as active")
 -- another map with nothing to pick up: turn-ins elsewhere, then the zone with the most xp on offer

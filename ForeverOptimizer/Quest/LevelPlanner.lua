@@ -70,9 +70,96 @@ function LP:Fade(questLevel, level)
 end
 
 -- ---------------------------------------------------------------------------
+-- Objectives of a candidate: how many, and for drops at what rate
+-- ---------------------------------------------------------------------------
+-- The count comes from a character's log when one of yours had the quest (QuestTracker's req),
+-- else from the first number in the matching line of QuestieDB's objectivesText, else a default.
+-- The drop rate is what QuestEfficiency saw for the objective on any character (items per kill,
+-- from five kills), else a coin flip. Expected kills: the count for a creature, count / rate for a drop.
+-- rows = { { label, kind = "kill"|"drop"|"object", count, rate (drops), kills, seconds (objects),
+--            source = "seen" (history rate) | "log" (recorded req) | "text" | "default" }, ... }
+local DEFAULT_COUNT = { kill = 8, drop = 8, object = 6 }
+local DEFAULT_RATE = 0.5
+local OBJECT_SECONDS = 15
+
+local function FirstInt(s) local n = type(s) == "string" and s:match("%d+") return n and tonumber(n) end
+local function Mentions(text, name) return type(text) == "string" and type(name) == "string" and name ~= "" and text:lower():find(name:lower(), 1, true) ~= nil end
+
+function LP:Objectives(qid, q)
+    local QDB, QT, QE = FO.QuestDB, FO:GetModule("Quest.QuestTracker"), FO:GetModule("Quest.QuestEfficiency")
+    local obj = q and q.objectives or {}
+    local rows = {}
+    for _, row in ipairs(obj[1] or {}) do
+        local id = U.Num(row[1])
+        rows[#rows + 1] = { kind = "kill", label = U.Str(row[2]) or (id and QDB and QDB:NpcName(id)) or ("npc " .. tostring(id)) }
+    end
+    for _, row in ipairs(obj[2] or {}) do
+        local id = U.Num(row[1])
+        rows[#rows + 1] = { kind = "object", label = U.Str(row[2]) or (id and QDB and QDB:ObjectName(id)) or ("object " .. tostring(id)) }
+    end
+    for _, row in ipairs(obj[3] or {}) do
+        local id = U.Num(row[1])
+        rows[#rows + 1] = { kind = "drop", label = U.Str(row[2]) or (id and U.ItemName(id)) or ("item " .. tostring(id)) }
+    end
+    if #rows == 0 then return rows end
+    -- counts: the recorded log by name, by position when the shapes line up; then the text the same way
+    local rec = QT and QT.db.quests[qid]
+    local logged, nLogged = rec and rec.objectives or {}, 0
+    for _ in pairs(logged) do nLogged = nLogged + 1 end
+    local lines = q.objectivesText or {}
+    local anyCount
+    for _, line in ipairs(lines) do anyCount = anyCount or FirstInt(line) end
+    for i, o in ipairs(rows) do
+        for idx, lo in pairs(logged) do
+            if (lo.req or 0) > 0 and Mentions(lo.text, o.label) then o.count, o.source, o.idx = lo.req, "log", idx break end
+        end
+        if not o.count and nLogged == #rows and logged[i] and (logged[i].req or 0) > 0 then o.count, o.source, o.idx = logged[i].req, "log", i end
+        if not o.count then
+            for _, line in ipairs(lines) do
+                local n = FirstInt(line)
+                if n and Mentions(line, o.label) then o.count, o.source = n, "text" break end
+            end
+        end
+        if not o.count and #lines == #rows and FirstInt(lines[i]) then o.count, o.source = FirstInt(lines[i]), "text" end
+        if not o.count and anyCount then o.count, o.source = anyCount, "text" end
+        if not o.count then o.count, o.source = DEFAULT_COUNT[o.kind], "default" end
+    end
+    -- rates for drops: history by name, else by the recorded log index
+    local hist = QE and QE.db and QE.db.history or {}
+    local prefix = tostring(qid) .. "/"
+    for _, o in ipairs(rows) do
+        if o.kind == "drop" then
+            local h
+            for key, seen in pairs(hist) do
+                if key:sub(1, #prefix) == prefix and (seen.kills or 0) >= 5 and Mentions(seen.text, o.label) then h = seen break end
+            end
+            if not h and o.idx then local r2 = hist[prefix .. o.idx] if r2 and (r2.kills or 0) >= 5 then h = r2 end end
+            local rate = h and (h.items or 0) / h.kills or nil
+            if rate and rate > 0 then o.rate, o.source = math.min(1, rate), "seen" else o.rate = DEFAULT_RATE end
+            o.kills = o.count / o.rate
+        elseif o.kind == "kill" then
+            o.kills = o.count
+        else
+            o.seconds = o.count * OBJECT_SECONDS
+        end
+    end
+    return rows
+end
+
+-- One line of arithmetic for the kill and drop objectives, nil when there are none
+function LP:ObjectiveText(rows)
+    local parts = {}
+    for _, o in ipairs(rows or {}) do
+        if o.kind == "drop" then parts[#parts + 1] = string.format("%s: %.0f at %.0f %% = %.0f kills (%s)", o.label, o.count, o.rate * 100, o.kills, o.source)
+        elseif o.kind == "kill" then parts[#parts + 1] = string.format("%s: %.0f kills (%s)", o.label, o.count, o.source) end
+    end
+    return #parts > 0 and table.concat(parts, ", ") or nil
+end
+
+-- ---------------------------------------------------------------------------
 -- Candidates: quests you could pick up here, scored
 -- ---------------------------------------------------------------------------
--- cand = { id, name, level, giver, x, y, dist, xp, src, fade, minutes, yards, kills, score, why (dropped) | elsewhere (map name) }
+-- cand = { id, name, level, giver, x, y, dist, xp, src, fade, minutes, yards, objs, kills, score, why (dropped) | elsewhere (map name) }
 function LP:Score(r, mapID, px, py, level)
     local QDB, RP = FO.QuestDB, FO.Router
     local q = r.q
@@ -107,12 +194,17 @@ function LP:Score(r, mapID, px, py, level)
         local any = QDB:Finishers(r.id)[1]
         c.elsewhere = c.elsewhere or (any and U.MapName(any.mapID)) or "somewhere unmapped"
     end
-    -- kills: 8 per creature objective, 16 per drop objective (half drop), objects 6 at 15 s
+    -- kills at the measured pace: the count for creatures, count / drop rate for items; objects 15 s each
     local XT = FO:GetModule("Grinding.XPTracker")
     local gap = XT and XT.InterKillGap and XT:InterKillGap() or nil
     gap = gap or 20
-    c.kills = 8 * #(obj[1] or {}) + 16 * #(obj[3] or {})
-    local seconds = c.kills * gap + 6 * 15 * #(obj[2] or {})
+    c.objs = self:Objectives(r.id, q)
+    local kills, seconds = 0, 0
+    for _, o in ipairs(c.objs) do
+        if o.kills then kills = kills + o.kills else seconds = seconds + (o.seconds or 0) end
+    end
+    c.kills = kills
+    seconds = seconds + kills * gap
     c.yards = yards
     c.minutes = 1 + yards / RUN + seconds / 60
     c.value = (c.xp or 0) * c.fade
@@ -497,6 +589,8 @@ function LP:Why()
         local verdict = c.why and ("|cff888888" .. c.why .. "|r") or c.elsewhere and ("|cffaaaaaaleads to " .. c.elsewhere .. "|r") or "|cff80ff80chosen|r"
         print("  %-30s L%-2d %6s xp %4.0f min %5.0f/min  %s", U.Trunc(c.name, 30), c.level,
               c.xp and string.format("%s%.0f", c.src == "est" and "~" or "", c.xp) or "?", c.minutes, c.score, verdict)
+        local arith = self:ObjectiveText(c.objs)
+        if arith then print("    %s", arith) end
     end
 end
 
