@@ -28,16 +28,19 @@ local print = FO:Printer("Quest")
 --   leaving early  when another zone pays half again what is left here per
 --               minute after the travel, a Leave step says so first and the
 --               zone's steps follow it; what remains here stays listed
+--   grinding    when the best mob you have killed here pays more per minute
+--               than the quests by the same margin (or the map is dry and the
+--               next zone is far), a Grind step says so with the xp per hour
 --
 -- The plan is rebuilt on every quest log change, map change and /fo guide sync.
 -- Without QuestieDB it still routes the quest log; pickups and zones need it.
 -- ===========================================================================
 local LP = FO:NewModule("Quest.LevelPlanner", {
     account = "planner",
-    defaults = { settings = { maxPickups = 12, minShare = 0.1, parkMinutes = 10, zoneBelow = 5, zoneAbove = 3, leaveMargin = 1.5, nearYards = 1500 }, chars = {} },
+    defaults = { settings = { maxPickups = 12, minShare = 0.1, parkMinutes = 10, zoneBelow = 5, zoneAbove = 3, leaveMargin = 1.5, nearYards = 1500, grindMinutes = 15 }, chars = {} },
 })
 FO.Planner = LP
-LP.plan = nil          -- { steps, mapID, at, cands, loop, offMap, dry, zone, leave, xp, total }
+LP.plan = nil          -- { steps, mapID, at, cands, loop, offMap, dry, zone, leave, grind, xp, total }
 LP.parked = {}         -- step key -> GetTime() when skipped
 LP.skipOrder = {}      -- keys in the order they were skipped (for Back)
 LP.zoneCache = nil
@@ -619,11 +622,12 @@ end
 -- ---------------------------------------------------------------------------
 -- Steps
 -- ---------------------------------------------------------------------------
--- step = { kind = "pickup"|"do"|"turnin"|"away"|"fly"|"zone"|"train"|"hearth"|"leave", key, mapID, x, y, short, label (with verb), leg,
+-- step = { kind = "pickup"|"do"|"turnin"|"away"|"fly"|"zone"|"train"|"hearth"|"leave"|"grind", key, mapID, x, y, short, label (with verb), leg,
 --          quests = { [qid] = title }, note, xp, stop (router stop, on-map kinds),
 --          chain = { { id, name, xp, giver, same }, ... } and chainXP on a turn-in that unlocks follow-ups here,
 --          border = true on a pickup over the border (mapID is the neighbouring map, leg the world yards from you),
---          with = the leave step's key on the travel steps that go with it (Skip and Back move them together) }
+--          with = the leave step's key on the travel steps that go with it (Skip and Back move them together),
+--          grind = the spot (GrindSpot) and toLevel on a grind step; its xp is what the next level needs }
 local function SortedKeys(t) local k = {} for key in pairs(t or {}) do k[#k + 1] = tostring(key) end table.sort(k) return k end
 
 local function StopKey(st)
@@ -631,7 +635,7 @@ local function StopKey(st)
     return st.kind .. ":" .. table.concat(SortedKeys(st.quests), ",")
 end
 
-local VERB = { pickup = "Pick up", ["do"] = "Do", turnin = "Turn in", away = "Pick up", fly = "Fly to", zone = "Go to", train = "Train", hearth = "Set hearth", leave = "Leave for" }
+local VERB = { pickup = "Pick up", ["do"] = "Do", turnin = "Turn in", away = "Pick up", fly = "Fly to", zone = "Go to", train = "Train", hearth = "Set hearth", leave = "Leave for", grind = "Grind" }
 
 function LP:StepFromStop(st)
     local step = { kind = st.kind == "objective" and "do" or st.kind, key = StopKey(st), mapID = st.mapID, x = st.x, y = st.y,
@@ -734,6 +738,122 @@ function LP:LeaveEarly(mapID, px, py, steps, cands, chosen, total)
     return st, zone, { here = here, there = there, ratio = ratio, margin = margin, held = ratio < margin, zone = zone, hereBy = hereBy, thereBy = thereBy }
 end
 
+-- ---------------------------------------------------------------------------
+-- Grinding: the fallback when no quest pays
+-- ---------------------------------------------------------------------------
+-- The grind spot comes from your own kills: a mob in the mob database with a recorded kill point on
+-- this map (FarmingEfficiency's spawn points, else QuestieDB's spawns for a mob you killed elsewhere),
+-- its level from GRIND_BELOW under yours to GRIND_ABOVE over, ranked by xp per second of fighting (xp
+-- a kill over the measured time to kill), by xp a kill when no fight was timed. Its xp per hour is the
+-- xp a kill over the gap between kills: the mob's own measured gap, else the median inter-kill gap of
+-- this session, else the time to kill plus ten seconds, else GRIND_GAP.
+-- A Grind step heads the plan when the spot pays leaveMargin times (GRIND_MARGIN when leaving early
+-- is off) both the best pickup's xp per minute and what is left here, and more than the leave zone
+-- would after travel when there is one; on a dry map it goes before the zone step when there is no
+-- zone to go to, the zone pays less after the travel than the grind, or the zone is more than
+-- grindMinutes away. /fo guide grind <minutes|off>; off never adds the step.
+local GRIND_BELOW, GRIND_ABOVE = 4, 2
+local GRIND_GAP = 20
+local GRIND_MARGIN = 1.5
+
+-- spot = { npcID, name, level, mapID, x, y (the nearest recorded point to you), xph, xpk, kills, ttk, xps, gap, gapSource,
+--          yards, minutes (on foot) }, nil when nothing qualifies
+function LP:GrindSpot(mapID, px, py, level)
+    local MD, FE, XT, QDB = FO:GetModule("Grinding.MobDatabase"), FO:GetModule("Grinding.FarmingEfficiency"), FO:GetModule("Grinding.XPTracker"), FO.QuestDB
+    if not (MD and MD.db and mapID) then return nil end
+    level = level or Level()
+    local hasDB = QDB and QDB.available
+    local function nearest(points)
+        local x, y, d
+        for _, p in ipairs(points or {}) do
+            if p[1] == mapID and p[2] and p[3] then
+                local dd = px and Yards(mapID, px, py, p[2], p[3]) or 0
+                if not d or dd < d then x, y, d = p[2], p[3], dd end
+            end
+        end
+        return x, y, d
+    end
+    local best, bestM
+    for id, m in pairs(MD.db.mobs) do
+        if type(id) == "number" and (m.kills or 0) > 0 and (m.xp or 0) > 0 then
+            local lv = U.Num(m.level)
+            if not lv and hasDB then local lo, hi = QDB:NpcLevels(id) lv = hi or lo end
+            if lv and lv >= level - GRIND_BELOW and lv <= level + GRIND_ABOVE then
+                local sp = FE and FE.db and FE.db.spawns[id]
+                local x, y, d = nearest(sp and sp.points)
+                if not x and hasDB then x, y, d = nearest(QDB:NpcSpawns(id)) end
+                if x then
+                    local mt = MD:Metrics(id, m)
+                    local better
+                    if not best then better = true
+                    elseif mt.xpPerSec and bestM.xpPerSec then better = mt.xpPerSec > bestM.xpPerSec
+                    elseif mt.xpPerSec or bestM.xpPerSec then better = mt.xpPerSec ~= nil
+                    else better = mt.xpk > bestM.xpk end
+                    if better then
+                        best = { npcID = id, name = m.name or (sp and sp.name) or (hasDB and QDB:NpcName(id)) or ("npc " .. id), level = lv, mapID = mapID, x = x, y = y,
+                                 xpk = mt.xpk, kills = mt.kills, ttk = mt.ttk, xps = mt.xpPerSec, yards = d, minutes = d / RUN }
+                        bestM = mt
+                    end
+                end
+            end
+        end
+    end
+    if not best then return nil end
+    local gap, src = bestM.gap, "measured on this mob"
+    if not gap then gap, src = XT and XT.InterKillGap and XT:InterKillGap() or nil, "your recent pace" end
+    if not gap and best.ttk then gap, src = best.ttk + 10, "its kill time plus ten seconds" end
+    if not gap then gap, src = GRIND_GAP, "assumed" end
+    best.gap, best.gapSource = gap, src
+    best.xph = 3600 * best.xpk / gap
+    return best
+end
+
+-- The step for a spot; cmp is the comparison it was chosen by (plan.grind)
+function LP:GrindStep(spot, level, cmp)
+    local have, max = U.Num(UnitXP and UnitXP("player")), U.Num(UnitXPMax and UnitXPMax("player"))
+    local need = have and max and max > have and (max - have) or nil
+    local tail
+    if cmp.why == "dry" then
+        if cmp.zone then tail = string.format("nothing left to quest here, %s is %s", cmp.zone.name, cmp.zone.minutes and string.format("%.0f min away", cmp.zone.minutes) or "far")
+        else tail = "nothing left to quest here and no zone to go to" end
+    else
+        tail = string.format("questing here pays ~%.0f xp/min", cmp.here or 0)
+    end
+    return { kind = "grind", key = "grind:" .. spot.npcID, mapID = spot.mapID, x = spot.x, y = spot.y, npc = spot.name, quests = {}, grind = spot, leg = spot.yards,
+             short = string.format("%s (L%.0f)", spot.name, spot.level), label = string.format("Grind %s until level %.0f", spot.name, level + 1), toLevel = level + 1, xp = need,
+             note = string.format("~%.0f xp/hr from your kills (%.0f kills), %.0f min away; %s", spot.xph, spot.kills, spot.minutes, tail) }
+end
+
+-- Whether to grind here. Returns the step and the comparison for plan.grind:
+-- { spot, gpm (xp per minute), why = "beats" | "dry", margin, here, hereBy, best, zone, there (the zone's rate after travel) }.
+-- leave is the leave-early comparison when a Leave step is on the table.
+function LP:GrindEarly(mapID, px, py, level, steps, cands, chosen, total, best, dry, zone, leave)
+    local s = self.db.settings
+    local minutes = s.grindMinutes or 0
+    if minutes <= 0 then return nil end
+    local spot = self:GrindSpot(mapID, px, py, level)
+    if not spot then return nil end
+    local gpm = spot.xph / 60
+    local cmp = { spot = spot, gpm = gpm, zone = zone, minutes = minutes }
+    if dry then
+        cmp.why = "dry"
+        if zone and zone.xp > 0 then cmp.there = self:ThereRate(zone, cands) end
+        if zone and zone.minutes and zone.minutes <= minutes and (cmp.there or 0) >= gpm then return nil end
+    else
+        local margin = (s.leaveMargin or 0) > 0 and s.leaveMargin or GRIND_MARGIN
+        cmp.why, cmp.margin, cmp.best = "beats", margin, best or 0
+        if gpm < margin * (best or 0) then return nil end   -- the cheap bar first; HereRate reads the drop trackers
+        local here, hereBy = self:HereRate(mapID, steps, cands, chosen, total)
+        cmp.here, cmp.hereBy = here, hereBy
+        if gpm < margin * here then return nil end
+        if leave then
+            cmp.there = leave.there
+            if leave.there >= gpm then return nil end
+        end
+    end
+    return self:GrindStep(spot, level, cmp), cmp
+end
+
 -- Build the plan. Returns the plan, or nil and a reason.
 function LP:Plan()
     local QDB, RP, QT = FO.QuestDB, FO.Router, FO:GetModule("Quest.QuestTracker")
@@ -828,22 +948,38 @@ function LP:Plan()
         self:AddChain(st)
     end
 
-    -- 5. nothing left here: quests that lead away, then the next zone. Something left, but another zone
-    --    pays better per minute after the travel: say so first, the zone's steps with it, the rest after
+    -- 5. nothing left here: quests that lead away, a grind when the next zone is far or pays less, then the
+    --    next zone. Something left, but another zone pays better per minute after the travel: say so first,
+    --    the zone's steps with it, the rest after; a grind spot that pays better still takes the leave's place
     local dry = (not loop or #loop.stops == 0) and n == 0
-    local zone, leave, front = nil, nil, {}
-    if dry and hasDB then
-        table.sort(leaving, function(a, b) return a.dist < b.dist end)
-        for _, c in ipairs(leaving) do
-            steps[#steps + 1] = { kind = "away", key = "away:" .. c.id, mapID = mapID, x = c.x, y = c.y, npc = c.giver, quests = { [c.id] = c.name },
-                                  short = c.name .. " from " .. (c.giver or "?"), label = "Pick up " .. c.name, xp = c.xp, note = "leads to " .. c.elsewhere, leg = c.dist }
+    local zone, leave, grind, front = nil, nil, nil, {}
+    if dry then
+        if hasDB then
+            table.sort(leaving, function(a, b) return a.dist < b.dist end)
+            for _, c in ipairs(leaving) do
+                steps[#steps + 1] = { kind = "away", key = "away:" .. c.id, mapID = mapID, x = c.x, y = c.y, npc = c.giver, quests = { [c.id] = c.name },
+                                      short = c.name .. " from " .. (c.giver or "?"), label = "Pick up " .. c.name, xp = c.xp, note = "leads to " .. c.elsewhere, leg = c.dist }
+            end
+            zone = self:NextZone()
         end
-        zone = self:NextZone()
+        local g, gcmp = self:GrindEarly(mapID, px, py, level, steps, cands, chosen, total, best, true, zone)
+        if g then steps[#steps + 1] = g grind = gcmp end
         if zone then self:ZoneSteps(zone, mapID, px, py, level, steps) end
-    elseif hasDB then
-        local st, z, cmp = self:LeaveEarly(mapID, px, py, steps, cands, chosen, total)
-        if st then
-            zone, leave = z, cmp
+    else
+        local st, z, cmp
+        if hasDB then st, z, cmp = self:LeaveEarly(mapID, px, py, steps, cands, chosen, total) end
+        local g, gcmp = self:GrindEarly(mapID, px, py, level, steps, cands, chosen, total, best, false, z, cmp)
+        if g and st and self:Parked(g.key) then
+            -- the grind was skipped: the leave suggestion takes its place until it comes back
+            gcmp.parked = true
+            table.insert(steps, 1, g)
+            g = nil
+        end
+        if g then
+            grind = gcmp
+            front[1] = g
+        elseif st then
+            zone, leave, grind = z, cmp, gcmp
             front[1] = st
             self:ZoneSteps(zone, mapID, px, py, level, front)
         end
@@ -859,7 +995,7 @@ function LP:Plan()
         if leave then front[#front + 1] = hearth
         else table.insert(steps, zone and #steps + 1 or 2, hearth) end
     end
-    if leave then
+    if front[1] then
         for i = 2, #front do front[i].with = front[1].key end
         for i = #front, 1, -1 do table.insert(steps, 1, front[i]) end
     end
@@ -868,7 +1004,7 @@ function LP:Plan()
     for _, st in ipairs(steps) do if st.kind == "turnin" and st.xp then xp = xp + st.xp end end
     for _, c in ipairs(cands) do if chosen[c.id] then xp = xp + c.value end end
     local plan = { steps = steps, mapID = mapID, px = px, py = py, at = GetTime(), cands = cands, chosen = chosen, loop = loop, offMap = offMap, dry = dry, zone = zone,
-                   leave = leave, xp = xp, total = total, level = level, hasDB = hasDB }
+                   leave = leave, grind = grind, xp = xp, total = total, level = level, hasDB = hasDB }
     for i, st in ipairs(steps) do st.num = i end
     return plan
 end
@@ -987,6 +1123,8 @@ function LP:StepText(st, plain)
         return "Set hearth at " .. Gold(plain, st.npc or "?") .. " in " .. (st.place or U.MapName(st.mapID)) .. coords
     elseif st.kind == "leave" then
         return "Nothing here beats " .. Gold(plain, st.short or "?")
+    elseif st.kind == "grind" then
+        return "Grind " .. Gold(plain, st.npc or "?") .. " until level " .. string.format("%.0f", st.toLevel or 0) .. coords
     end
     return st.label or "?"
 end
@@ -999,7 +1137,8 @@ function LP:ArrowLabel(st)
     elseif st.kind == "fly" then return "Fly: " .. (st.npc or "?")
     elseif st.kind == "train" then return "Train: " .. (st.npc or "?")
     elseif st.kind == "hearth" then return "Hearth: " .. ((st.npc or "?"):gsub("^Innkeeper ", ""))
-    elseif st.kind == "leave" then return "Leave for: " .. (st.short or "?") end
+    elseif st.kind == "leave" then return "Leave for: " .. (st.short or "?")
+    elseif st.kind == "grind" then return "Grind: " .. (st.npc or "?") end
     return st.short or st.label or "?"
 end
 
@@ -1068,6 +1207,9 @@ function LP:Print()
     if #dropped > 0 then print("  left out: %s", table.concat(dropped, ", ")) end
     local lv = plan.leave
     if lv then print("  leave: here ~%.0f xp/min, %s ~%.0f xp/min after travel%s", lv.here, lv.zone.name, lv.there, lv.held and " (kept from the last plan)" or "") end
+    local gr = plan.grind
+    if gr then print("  grind: %s ~%.0f xp/min (~%.0f xp/hr from %.0f kills)%s", gr.spot.name, gr.gpm, gr.spot.xph, gr.spot.kills,
+                     gr.parked and " (skipped; the leave suggestion stands in)" or gr.why == "dry" and " on a dry map" or "") end
     if not plan.hasDB then print("  QuestieDB is not installed: only your log is routed. Install it for pickups and zone suggestions.") end
 end
 
@@ -1103,6 +1245,22 @@ function LP:Why()
                       lv.zone.name, lv.there, lv.thereBy.xp, lv.zone.n, lv.thereBy.per, lv.thereBy.travel)
                 print("  that is %.2fx; the bar is %.2fx (/fo guide leave <factor|off>)%s. Skip parks the suggestion and its travel steps for %d min.",
                       lv.ratio, lv.margin, lv.held and ", kept from the last plan while it still pays more than here" or "", self.db.settings.parkMinutes or 10)
+            end
+        elseif cur.kind == "grind" then
+            local gr, sp = plan.grind, cur.grind
+            if gr and sp then
+                print("  %s pays ~%.0f xp/hr (~%.0f xp/min) from your own kills: ~%.0f xp a kill every ~%.0f s (%s) over %.0f kills, level %.0f against your %d.",
+                      sp.name, sp.xph, gr.gpm, sp.xpk, sp.gap, sp.gapSource, sp.kills, sp.level, plan.level or Level())
+                if gr.why == "dry" then
+                    if gr.zone then
+                        print("  nothing left on this map; %s is %s and would pay ~%.0f xp/min after travel, so grind here until level %.0f first (the zone goes first when it is within %.0f min and pays more; /fo guide grind <minutes|off>).",
+                              gr.zone.name, gr.zone.minutes and string.format("~%.0f min away", gr.zone.minutes) or "far", gr.there or 0, cur.toLevel or 0, gr.minutes or 0)
+                    else print("  nothing left on this map and no zone to suggest; grind here until level %.0f.", cur.toLevel or 0) end
+                else
+                    print("  what is left here pays ~%.0f xp/min and the best pickup ~%.0f; the grind has to pay %.2fx both (the leave bar, /fo guide leave)%s. Skip parks it for %d min, /fo guide grind off never suggests it.",
+                          gr.here or 0, gr.best or 0, gr.margin or 0, gr.there and string.format(" and beats %s at ~%.0f xp/min after travel", gr.zone and gr.zone.name or "the next zone", gr.there) or "",
+                          self.db.settings.parkMinutes or 10)
+                end
             end
         end
         if cur.chain then

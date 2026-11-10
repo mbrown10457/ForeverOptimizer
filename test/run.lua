@@ -1013,6 +1013,12 @@ noErrors("leveling guide")
 -- Live route: steps built from the log and the pickups on this map, scored by xp per minute, next zone when the map is dry
 S.qdb.quests[207] = { name = "Group Thing", questLevel = 24, requiredLevel = 22, startedBy = { { 2497 } }, finishedBy = { { 2497 } }, objectives = { { { 580, "Bloodscalp Warrior" } } }, questFlags = 2 }
 local LPm = FO.Planner
+-- the kill history (ten Bloodscalp Warriors at 180 xp, a kill every ~18 s, ~588 xp/min) would pay 1.5x the best pickup here and head every plan
+-- below with a grind step; the recorded pace is halved for this section (~294 xp/min) so the quests win, and restored at its end
+do local lmob = FO:GetModule("Grinding.MobDatabase").db.mobs[595] lmob.gapTime = lmob.gapTime * 2 end
+-- the live drop trackers count every kill since they were made, and the planner reads them (HereRate) whenever it weighs a grind or a leave;
+-- flushed here so the section's measured-kill minutes do not depend on when an earlier test first made them
+QE:Flush(101) QE:Flush(102)
 check(LPm ~= nil and LPm:RewardXP(201, 24) == 2680 and select(2, LPm:RewardXP(201, 24)) == "est" and LPm:RewardXP(1, 10) == 600 and LPm:Fade(16, 23) == 0.6 and LPm:Fade(20, 23) == 1, "reward estimate by quest level and the gray fade")
 SlashCmdList.FOREVEROPTIMIZER("guide auto")
 check(GD.live and GD.route == nil and LPm.plan ~= nil, "/fo guide auto switches to the live route (" .. tostring(LPm.err) .. ")")
@@ -1033,6 +1039,51 @@ SlashCmdList.FOREVEROPTIMIZER("guide back")
 check(LPm:Current() and LPm:Current().key == lcur.key and not LPm.parked[lcur.key], "back unparks it")
 SlashCmdList.FOREVEROPTIMIZER("guide why") check(outHas("Welcome to the Jungle") and outHas("chosen") and outHas("group quest"), "/fo guide why scores every pickup with a verdict")
 check(lgroup.objs and #lgroup.objs == 1 and lgroup.objs[1].kind == "kill" and lgroup.objs[1].count == 8 and lgroup.objs[1].source == "default" and lgroup.kills == 8, "a kill objective with no text or history costs the default 8 kills")
+-- grind fallback: Bloodscalp Warrior (L24, ten kills at 180 xp, a kill every ~37 s at the slowed pace) is the best spot from your own history, under
+-- the player's feet; at 180 xp a kill it pays ~294 xp/min, short of 1.5x the best pickup (~374), so no step; three times the xp a kill makes it head the plan
+do
+local MDm = FO:GetModule("Grinding.MobDatabase")
+local lspot = LPm:GrindSpot(1434, 0.40, 0.50, 23)
+local lmet = MDm:Metrics(595, MDm.db.mobs[595])
+check(lspot and lspot.npcID == 595 and lspot.name == "Bloodscalp Warrior" and lspot.level == 24 and lspot.x == 0.4 and lspot.y == 0.5 and lspot.xpk == 180 and lspot.kills == 10 and lspot.yards == 0 and lspot.minutes == 0
+      and lmet.gap and lspot.gap == lmet.gap and lspot.gapSource == "measured on this mob" and math.abs(lspot.xph - 3600 * 180 / lmet.gap) < 1e-6,
+      "grind spot: the mob you killed here, its xp a kill over its measured gap (" .. tostring(lspot and lspot.xph) .. " xp/hr)")
+check(LPm:GrindSpot(1426, 0.40, 0.50, 23) == nil and LPm:GrindSpot(1434, 0.40, 0.50, 22) ~= nil and LPm:GrindSpot(1434, 0.40, 0.50, 21) == nil and LPm:GrindSpot(1434, 0.40, 0.50, 28) ~= nil and LPm:GrindSpot(1434, 0.40, 0.50, 29) == nil,
+      "no spot on a map you have not killed on, nor when the mob is more than two over or four under your level")
+check(LPm.db.settings.grindMinutes == 15 and lplan.grind == nil and lidx("grind") == nil, "grindMinutes defaults to 15; at 180 xp a kill the spot does not beat the quests here by the bar")
+MDm.db.mobs[595].xp = 5400
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+lplan = LPm.plan
+lkinds = {} for _, st in ipairs(lplan.steps) do lkinds[#lkinds + 1] = st.kind end
+local lgrind, lgr = lplan.steps[1], lplan.grind
+check(#lplan.steps == 6 and lgrind.kind == "grind" and lgrind.key == "grind:595" and lgrind.mapID == 1434 and lgrind.x == 0.4 and lgrind.y == 0.5 and lgrind.npc == "Bloodscalp Warrior" and lgrind.toLevel == 24 and lkinds[2] == "do",
+      "the grind step heads the plan with the loop after it (" .. table.concat(lkinds, ",") .. ")")
+check(lgr and lgr.why == "beats" and lgr.margin == 1.5 and lgr.there == nil and math.abs(lgr.spot.xph - 3600 * 540 / lmet.gap) < 1e-6 and math.abs(lgr.gpm - lgr.spot.xph / 60) < 1e-9
+      and lgr.gpm >= 1.5 * math.max(lgr.here, lgr.best) and lgr.best == lplan.cands[1].score and lgr.here > 0,
+      "grind arithmetic: 540 xp a kill over the gap, per minute at least 1.5x both the loop and the best pickup (" .. tostring(lgr and lgr.gpm) .. " against " .. tostring(lgr and lgr.here) .. " and " .. tostring(lgr and lgr.best) .. ")")
+check(lgrind.xp == UnitXPMax() - UnitXP() and lgrind.short == "Bloodscalp Warrior (L24)" and lgrind.label == "Grind Bloodscalp Warrior until level 24" and LPm:StepText(lgrind, true) == "Grind Bloodscalp Warrior until level 24 (40.0, 50.0)" and LPm:ArrowLabel(lgrind) == "Grind: Bloodscalp Warrior",
+      "grind step text, label and arrow label (" .. LPm:StepText(lgrind, true) .. ")")
+check(lgrind.note == string.format("~%.0f xp/hr from your kills (10 kills), 0 min away; questing here pays ~%.0f xp/min", lgr.spot.xph, lgr.here) and (LPm:StepDetail(lgrind) or ""):find(string.format("~%.0f xp  ~", UnitXPMax() - UnitXP()), 1, true) == 1,
+      "grind note and detail (" .. tostring(LPm:StepDetail(lgrind)) .. ")")
+check(LPm:Current() and LPm:Current().key == "grind:595" and AR.target and AR.target.label == "here: Bloodscalp Warrior (L24)" and AR.target.arrive == 0, "the grind step is current and the arrow holds the spot under your feet as here: (" .. tostring(AR.target and AR.target.label) .. ")")
+SlashCmdList.FOREVEROPTIMIZER("guide why") check(outHas(string.format("from your own kills: ~540 xp a kill every ~%.0f s (measured on this mob) over 10 kills", lmet.gap)) and outHas("the leave bar"), "/fo guide why prints the grind arithmetic and the bar")
+SlashCmdList.FOREVEROPTIMIZER("guide plan") check(outHas("grind: Bloodscalp Warrior ~"), "/fo guide plan prints the grind rate")
+SlashCmdList.FOREVEROPTIMIZER("guide skip")
+check(LPm.parked["grind:595"] and LPm:Current() and LPm:Current().kind == "do" and outHas("skipped: Grind Bloodscalp Warrior until level 24"), "skip parks the grind step; the loop's first step is current")
+SlashCmdList.FOREVEROPTIMIZER("guide back")
+check(not LPm.parked["grind:595"] and LPm:Current().key == "grind:595", "back brings it back")
+SlashCmdList.FOREVEROPTIMIZER("guide grind") check(outHas("(now 15)"), "/fo guide grind shows the minutes")
+SlashCmdList.FOREVEROPTIMIZER("guide grind off")
+lplan = LPm.plan
+check(LPm.db.settings.grindMinutes == 0 and lplan.grind == nil and #lplan.steps == 5 and lidx("grind") == nil and outHas("never suggests grinding"), "/fo guide grind off removes the step")
+SlashCmdList.FOREVEROPTIMIZER("guide grind 15")
+lplan = LPm.plan
+check(LPm.db.settings.grindMinutes == 15 and #lplan.steps == 6 and lplan.steps[1].key == "grind:595" and outHas("not within 15 min"), "/fo guide grind 15 restores it")
+MDm.db.mobs[595].xp = 1800
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+lplan = LPm.plan
+check(#lplan.steps == 5 and lplan.grind == nil and lplan.steps[1].kind == "do" and LPm:Current().key == lcur.key, "with the real kill record the plan is back to five steps")
+end
 -- objective counts: the recorded log by name, else the text; quest 101 is in the log with 12 ears required
 local lobjs = LPm:Objectives(101, FO.QuestDB:Quest(101))
 local lear, lwar for _, o in ipairs(lobjs) do if o.kind == "drop" then lear = o elseif o.kind == "kill" then lwar = o end end
@@ -1166,6 +1217,32 @@ for id = 220, 223 do S.qdb.quests[id] = { name = "Far Quest " .. id, questLevel 
 FO.QuestDB:InvalidateScan()
 local lhist = QE.db.history["101/1"]
 QE.db.history["101/1"] = { kills = 100, items = 2, text = "Bloodscalp Ear" }
+-- with the ears this slow a grind spot at 540 xp a kill (~882 xp/min) beats both what is left here and the far zone's rate after travel, so it
+-- takes the leave step's place; skipped, the leave suggestion stands in with the parked grind step after its travel steps. Grinding is then
+-- turned off so the leave checks below see the plan on its own
+do
+local lmob = FO:GetModule("Grinding.MobDatabase").db.mobs[595]
+lmob.xp = 5400
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+lplan = LPm.plan
+local lgl = lplan.grind
+check(lgl and lgl.why == "beats" and lgl.there and lgl.gpm > lgl.there and lgl.zone and lgl.zone.mapID == 1426 and lplan.leave == nil and lplan.steps[1].key == "grind:595" and lidx("leave") == nil and #lplan.steps == 6,
+      "a grind that pays more than the leave zone after travel takes the leave step's place (" .. tostring(lgl and lgl.gpm) .. " against " .. tostring(lgl and lgl.there) .. " xp/min)")
+SlashCmdList.FOREVEROPTIMIZER("guide why") check(outHas("and beats Stranglethorn Vale at ~"), "/fo guide why says the grind beats the zone too")
+SlashCmdList.FOREVEROPTIMIZER("guide skip")
+GD:Refresh("tick")
+lplan = LPm.plan
+lkinds = {} for _, st in ipairs(lplan.steps) do lkinds[#lkinds + 1] = st.kind end
+check(LPm.parked["grind:595"] and lplan.leave and lplan.grind and lplan.grind.parked and #lplan.steps == 8 and lplan.steps[1].key == "leave:1426" and lkinds[2] == "zone" and lplan.steps[3].key == "grind:595"
+      and LPm:Current().key == lplan.steps[4].key and LPm:Upcoming(1)[1].key == "leave:1426",
+      "skipped, the leave suggestion stands in as the next step (the loop step you were on stays current) and the parked grind step follows its travel steps (" .. table.concat(lkinds, ",") .. ")")
+SlashCmdList.FOREVEROPTIMIZER("guide plan") check(outHas("(skipped; the leave suggestion stands in)"), "/fo guide plan says the grind was skipped")
+SlashCmdList.FOREVEROPTIMIZER("guide back")
+check(not LPm.parked["grind:595"] and LPm:Current().key == "grind:595", "back brings the grind step back as current")
+SlashCmdList.FOREVEROPTIMIZER("guide grind off")
+lmob.xp = 1800
+end
+LPm.leaveMemo = nil
 check(LPm.db.settings.leaveMargin == 1.5 and LPm.leaveMemo == nil, "leaveMargin defaults to 1.5 and nothing is remembered")
 SlashCmdList.FOREVEROPTIMIZER("guide sync")
 lplan = LPm.plan
@@ -1214,6 +1291,8 @@ QE.db.history["101/1"] = lhist
 LPm.leaveMemo = nil
 SlashCmdList.FOREVEROPTIMIZER("guide sync")
 check(#LPm.plan.steps == 5 and LPm.plan.leave == nil, "the plan is back to five steps without the far quests")
+SlashCmdList.FOREVEROPTIMIZER("guide grind 15")
+check(LPm.db.settings.grindMinutes == 15 and #LPm.plan.steps == 5 and LPm.plan.grind == nil, "grinding is back on and still short of the bar here")
 -- another map with nothing to pick up: turn-ins elsewhere, then the zone with the most xp on offer, then the hearth at that zone's inn
 -- (Nimboya stands 1480 yards over the border from here, so the border radius is pulled in to keep the map dry for these checks)
 LPm.db.settings.nearYards = 1000
@@ -1291,6 +1370,7 @@ LPm:CharState().trainedAt = nil
 S.qdb.quests[207] = nil FO.QuestDB:Forget(207) FO.QuestDB:InvalidateScan()
 SlashCmdList.FOREVEROPTIMIZER("guide use 1")
 check(not GD.live and GD.route and GD.route.key == "orc-troll-1-20", "/fo guide use returns to the preset route")
+do local lmob = FO:GetModule("Grinding.MobDatabase").db.mobs[595] lmob.gapTime = lmob.gapTime / 2 end
 noErrors("live route")
 
 -- Item advisor: vendor, disenchant or auction

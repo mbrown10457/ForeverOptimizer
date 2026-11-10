@@ -319,8 +319,8 @@ function G:PointArrow(force)
         if key == lastArrowKey and not force then return end
         lastArrowKey = key
         -- NPC, zone and off-map steps keep pointing (the log or the map change moves on); an objective
-        -- patch is held as "here:" once reached, like the router does
-        if st.kind == "do" then
+        -- patch or a grind spot is held as "here:" once reached, like the router does
+        if st.kind == "do" or st.kind == "grind" then
             A:Set(st.mapID, st.x, st.y, LP:ArrowLabel(st), function()
                 if LP:Current() == st then A:Set(st.mapID, st.x, st.y, "here: " .. (st.short or "?"), nil, 0) end
             end)
@@ -625,7 +625,7 @@ function ForeverOptimizer_GuideSkip() if FO.Guide then FO.Guide:Skip() end end
 function ForeverOptimizer_GuideToggle() if FO.Guide then FO.Guide:Toggle() end end
 
 G.commands = {
-    guide = { help = "leveling guide: (status) | auto (live route from your log and QuestieDB) | plan | zones | why | skip | back | sync | pickups <n> | leave <factor|off> (suggest another zone when it pays this many times what is left here) | near <yards|off> (pickups from givers this close over a map border) | list | use <n|name> (preset) | goto <step> | autoskip on|off | reset | show | hide | arrow on|off", fn = function(self, arg)
+    guide = { help = "leveling guide: (status) | auto (live route from your log and QuestieDB) | plan | zones | why | skip | back | sync | pickups <n> | leave <factor|off> (suggest another zone when it pays this many times what is left here) | near <yards|off> (pickups from givers this close over a map border) | grind <minutes|off> (grind the best mob you have killed here when it pays more than the quests, or the map is dry and the next zone is further than this) | list | use <n|name> (preset) | goto <step> | autoskip on|off | reset | show | hide | arrow on|off", fn = function(self, arg)
         local sub, rest = U.SplitCmd(arg or "")
         if sub == "" or sub == "status" then
             for _, l in ipairs(self:Lines()) do print("%s", l) end
@@ -669,6 +669,19 @@ G.commands = {
             if s.nearYards > 0 then print("live route picks up from givers over the border within %d yards.", s.nearYards)
             else print("live route picks up on this map only.") end
             if self.live then self:Sync() end
+        elseif sub == "grind" then
+            local s = FO.Planner.db.settings
+            local n = tonumber(rest)
+            if rest == "off" then s.grindMinutes = 0
+            elseif n then s.grindMinutes = math.max(0, math.floor(n))
+            else
+                print("guide grind <minutes|off>: grind the best mob you have killed here when it pays more than the quests, or when the map is dry and the next zone is further than this (now %s)",
+                      (s.grindMinutes or 0) > 0 and string.format("%d", s.grindMinutes) or "off")
+                return
+            end
+            if s.grindMinutes > 0 then print("live route suggests grinding when it pays %.2fx the quests here, or on a dry map when the next zone is not within %d min.", (s.leaveMargin or 0) > 0 and s.leaveMargin or 1.5, s.grindMinutes)
+            else print("live route never suggests grinding.") end
+            if self.live then self:Sync() end
         elseif sub == "list" then
             local routes = self:Routes()
             print("  0. Live route from your quest log and QuestieDB%s  /fo guide auto", self.live and " |cff80ff80(active)|r" or "")
@@ -709,7 +722,7 @@ G.commands = {
             if self.db.arrow then lastArrowKey = nil self:PointArrow(true) elseif FO.Arrow then FO.Arrow:Clear() end
             print("guide arrow %s.", self.db.arrow and "on" or "off")
         else
-            print("guide: status | auto | plan | zones | why | skip | back | sync | pickups <n> | leave <factor|off> | near <yards|off> | list | use <n> | goto <n> | autoskip on|off | reset | show | hide | arrow on|off")
+            print("guide: status | auto | plan | zones | why | skip | back | sync | pickups <n> | leave <factor|off> | near <yards|off> | grind <minutes|off> | list | use <n> | goto <n> | autoskip on|off | reset | show | hide | arrow on|off")
         end
     end },
 }
