@@ -13,6 +13,8 @@ local print = FO:Printer("Quest")
 --               from giver to objectives to finisher and the kills it needs
 --   loop        the quest router orders the chosen pickups with your log's
 --               objective patches and turn-ins: nearest first, then 2-opt
+--   chains      a turn-in that unlocks a follow-up at the same NPC (or within a
+--               hundred yards) is worth the follow-up too: "then: X continues here"
 --   elsewhere   turn-ins on other maps follow the loop
 --   leaving     when the map has nothing left, quests that lead away are
 --               picked up last, then the next zone: the map with the most xp
@@ -30,6 +32,7 @@ LP.plan = nil          -- { steps, mapID, at, cands, loop, offMap, dry, zone, xp
 LP.parked = {}         -- step key -> GetTime() when skipped
 LP.skipOrder = {}      -- keys in the order they were skipped (for Back)
 LP.zoneCache = nil
+LP.chains = nil        -- { band, by = { [qid] = { quest ids it gates } }, byQuest = { [qid] = follow-ups } }
 
 local RUN = 7 * 60     -- yards per minute on foot
 
@@ -67,6 +70,107 @@ function LP:Fade(questLevel, level)
     local d = (level or Level()) - questLevel
     if d <= 5 then return 1 end
     return FADE[d] or 0.1
+end
+
+-- ---------------------------------------------------------------------------
+-- Chains: what a turn-in unlocks
+-- ---------------------------------------------------------------------------
+-- A follow-up is a quest that becomes available once this one is turned in: its nextInChain, or a
+-- quest in the zone band whose prerequisites name it (preSingle, or preGroup with the rest of the
+-- group already done), and that then passes Available with this quest treated as completed (level,
+-- race, class, exclusive, not done or in the log) but does not pass it today. The reverse index is
+-- built once per band (it changes with the level and the scan cache); the follow-ups are cached per
+-- quest and dropped on accept, turn-in and level up.
+local CHAIN_YARDS = 100
+
+local function Chains(self)
+    local QDB = FO.QuestDB
+    local s = self.db.settings
+    local band = QDB:InBand(Level(), s.zoneBelow, s.zoneAbove, false)
+    local c = self.chains
+    if c and c.band == band then return c end
+    local by = {}
+    local function gate(pid, fid) pid = math.abs(pid) local l = by[pid] if not l then l = {} by[pid] = l end l[#l + 1] = fid end
+    for _, fid in ipairs(band) do
+        local f = QDB:Quest(fid)
+        if f then
+            for _, pid in ipairs(f.preSingle or {}) do gate(pid, fid) end
+            for _, pid in ipairs(f.preGroup or {}) do gate(pid, fid) end
+        end
+    end
+    c = { band = band, by = by, byQuest = {} }
+    self.chains = c
+    return c
+end
+
+-- rows = { { id, name, level, xp (faded), q }, ... }
+function LP:FollowUps(qid)
+    local QDB = FO.QuestDB
+    if not (QDB and QDB.available and qid) then return {} end
+    local c = Chains(self)
+    local rows = c.byQuest[qid]
+    if rows then return rows end
+    rows = {}
+    c.byQuest[qid] = rows
+    local q = QDB:Quest(qid)
+    if not q then return rows end
+    local level, inLog, done, seen = Level(), QDB:InLogSet(), { [qid] = true }, { [qid] = true }
+    local ids = {}
+    if q.nextInChain ~= 0 then ids[#ids + 1] = q.nextInChain end
+    for _, fid in ipairs(c.by[qid] or {}) do ids[#ids + 1] = fid end
+    for _, fid in ipairs(ids) do
+        local f = not seen[fid] and QDB:Quest(fid)
+        seen[fid] = true
+        if f and not QDB:Available(f, level, inLog) and QDB:Available(f, level, inLog, done) then
+            local xp = self:RewardXP(fid, f.level)
+            rows[#rows + 1] = { id = fid, name = f.name, level = f.level, xp = (xp or 0) * self:Fade(f.level, level), q = f }
+        end
+    end
+    return rows
+end
+
+-- The follow-ups of qid that continue at a turn-in: given by one of its finishers (same), or by a
+-- starter within CHAIN_YARDS of the stop on its map. rows = { { id, name, xp, giver, same }, ... }
+function LP:ChainAt(qid, mapID, x, y)
+    local QDB = FO.QuestDB
+    local out = {}
+    local q = QDB and QDB.available and QDB:Quest(qid)
+    if not q then return out end
+    local finishers = {}
+    for _, npcID in ipairs(q.finishedBy[1] or {}) do finishers[npcID] = true end
+    for _, f in ipairs(self:FollowUps(qid)) do
+        local same, giver = false, nil
+        for _, npcID in ipairs(f.q.startedBy[1] or {}) do
+            if finishers[npcID] then same, giver = true, QDB:NpcName(npcID) break end
+        end
+        if not same and mapID and x and y then
+            for _, st in ipairs(QDB:Starters(f.id, mapID)) do
+                if Yards(mapID, x, y, st.x, st.y) <= CHAIN_YARDS then giver = st.label break end
+            end
+        end
+        if same or giver then out[#out + 1] = { id = f.id, name = f.name, xp = f.xp, giver = giver, same = same } end
+    end
+    return out
+end
+
+-- Hang the follow-ups that continue at a turn-in step on it: step.chain, their xp into step.xp
+function LP:AddChain(step)
+    local chain, seen, xp = {}, {}, 0
+    for qid in pairs(step.quests or {}) do
+        for _, f in ipairs(self:ChainAt(qid, step.mapID, step.x, step.y)) do
+            if not seen[f.id] then seen[f.id] = true chain[#chain + 1] = f xp = xp + f.xp end
+        end
+    end
+    if #chain == 0 then return end
+    table.sort(chain, function(a, b) return a.name < b.name end)
+    step.chain, step.chainXP = chain, xp
+    step.xp = (step.xp or 0) + xp
+end
+
+local function ChainText(f)
+    local xp = f.xp > 0 and string.format(" (~%.0f xp)", f.xp) or ""
+    if f.same then return "then: " .. f.name .. " continues here" .. xp end
+    return "then: " .. f.name .. " from " .. (f.giver or "?") .. " nearby" .. xp
 end
 
 -- ---------------------------------------------------------------------------
@@ -159,7 +263,8 @@ end
 -- ---------------------------------------------------------------------------
 -- Candidates: quests you could pick up here, scored
 -- ---------------------------------------------------------------------------
--- cand = { id, name, level, giver, x, y, dist, xp, src, fade, minutes, yards, objs, kills, score, why (dropped) | elsewhere (map name) }
+-- cand = { id, name, level, giver, x, y, dist, xp, src, fade, minutes, yards, objs, kills, chain, chainXP, value, score,
+--          why (dropped) | elsewhere (map name) }. value is the faded reward plus what the chain continues with at the finisher.
 function LP:Score(r, mapID, px, py, level)
     local QDB, RP = FO.QuestDB, FO.Router
     local q = r.q
@@ -187,9 +292,10 @@ function LP:Score(r, mapID, px, py, level)
     end
     local fin = QDB:Finishers(r.id, mapID)
     if #fin > 0 then
-        local bd
-        for _, f in ipairs(fin) do local d = Yards(mapID, lx, ly, f.x, f.y) if not bd or d < bd then bd = d end end
+        local bf, bd
+        for _, f in ipairs(fin) do local d = Yards(mapID, lx, ly, f.x, f.y) if not bd or d < bd then bf, bd = f, d end end
         yards = yards + bd
+        c.chain = self:ChainAt(r.id, mapID, bf.x, bf.y)
     elseif nObj == 0 then
         local any = QDB:Finishers(r.id)[1]
         c.elsewhere = c.elsewhere or (any and U.MapName(any.mapID)) or "somewhere unmapped"
@@ -207,7 +313,9 @@ function LP:Score(r, mapID, px, py, level)
     seconds = seconds + kills * gap
     c.yards = yards
     c.minutes = 1 + yards / RUN + seconds / 60
-    c.value = (c.xp or 0) * c.fade
+    c.chainXP = 0
+    for _, f in ipairs(c.chain or {}) do c.chainXP = c.chainXP + f.xp end
+    c.value = (c.xp or 0) * c.fade + c.chainXP
     c.score = c.value / c.minutes
     if not c.why and c.fade <= 0.2 then c.why = "gray" end
     if not c.why and (c.xp or 0) == 0 then c.why = "no reward known" end
@@ -280,7 +388,8 @@ end
 -- Steps
 -- ---------------------------------------------------------------------------
 -- step = { kind = "pickup"|"do"|"turnin"|"away"|"zone", key, mapID, x, y, short, label (with verb), leg,
---          quests = { [qid] = title }, note, xp, stop (router stop, on-map kinds) }
+--          quests = { [qid] = title }, note, xp, stop (router stop, on-map kinds),
+--          chain = { { id, name, xp, giver, same }, ... } and chainXP on a turn-in that unlocks follow-ups here }
 local function SortedKeys(t) local k = {} for key in pairs(t or {}) do k[#k + 1] = tostring(key) end table.sort(k) return k end
 
 local function StopKey(st)
@@ -301,6 +410,7 @@ function LP:StepFromStop(st)
         local xp, n = 0, 0
         for qid in pairs(st.quests) do local v = self:RewardXP(qid) if v then xp = xp + v n = n + 1 end end
         step.xp = n > 0 and xp or nil
+        self:AddChain(step)
     end
     return step
 end
@@ -366,6 +476,7 @@ function LP:Plan()
         local xp, nn = 0, 0
         for qid in pairs(st.quests) do local v = self:RewardXP(qid) if v then xp = xp + v nn = nn + 1 end end
         st.xp = nn > 0 and xp or nil
+        self:AddChain(st)
     end
 
     -- 4. nothing left here: quests that lead away, then the next zone
@@ -388,7 +499,7 @@ function LP:Plan()
 
     local xp = 0
     for _, st in ipairs(steps) do if st.kind == "turnin" and st.xp then xp = xp + st.xp end end
-    for _, c in ipairs(cands) do if chosen[c.id] then xp = xp + (c.xp or 0) * c.fade end end
+    for _, c in ipairs(cands) do if chosen[c.id] then xp = xp + c.value end end
     local plan = { steps = steps, mapID = mapID, px = px, py = py, at = GetTime(), cands = cands, chosen = chosen, loop = loop, offMap = offMap, dry = dry, zone = zone,
                    xp = xp, total = total, level = level, hasDB = hasDB }
     for i, st in ipairs(steps) do st.num = i end
@@ -465,7 +576,7 @@ function LP:Back()
 end
 
 function LP:Reset()
-    self.parked, self.skipOrder, self.currentKey, self.zoneCache = {}, {}, nil, nil
+    self.parked, self.skipOrder, self.currentKey, self.zoneCache, self.chains = {}, {}, nil, nil, nil
     if FO.QuestDB and FO.QuestDB.InvalidateScan then FO.QuestDB:InvalidateScan() end
 end
 
@@ -524,6 +635,7 @@ function LP:StepDetail(st)
         end
         if #lines > 0 then parts[#parts + 1] = U.Trunc(table.concat(lines, "; "), 70) end
     end
+    for _, f in ipairs(st.chain or {}) do parts[#parts + 1] = ChainText(f) end
     if st.note then parts[#parts + 1] = st.note end
     return #parts > 0 and table.concat(parts, "  ") or nil
 end
@@ -581,16 +693,22 @@ function LP:Why()
         elseif cur.kind == "turnin" then print("  the loop here is done; this turn-in is on another map.")
         elseif cur.kind == "away" then print("  nothing left on this map; this quest continues elsewhere, so take it before you go.")
         elseif cur.kind == "zone" then print("  nothing left on this map; this zone has the most xp on offer for your level.") end
+        if cur.chain then
+            local names = {}
+            for _, f in ipairs(cur.chain) do names[#names + 1] = f.name end
+            print("  chain: turning in here unlocks %s; ~%.0f xp of this step's value is that follow-up (same NPC or within %d yards).", table.concat(names, ", "), cur.chainXP or 0, CHAIN_YARDS)
+        end
     else print("no current step.") end
     if #plan.cands == 0 then print("  no quests to pick up on this map%s.", plan.hasDB and "" or " (QuestieDB not installed)") return end
     print("  pickups on this map, best xp per minute first (level, reward, estimated minutes):")
     for i, c in ipairs(plan.cands) do
         if i > 15 then print("  ... %d more", #plan.cands - 15) break end
         local verdict = c.why and ("|cff888888" .. c.why .. "|r") or c.elsewhere and ("|cffaaaaaaleads to " .. c.elsewhere .. "|r") or "|cff80ff80chosen|r"
-        print("  %-30s L%-2d %6s xp %4.0f min %5.0f/min  %s", U.Trunc(c.name, 30), c.level,
-              c.xp and string.format("%s%.0f", c.src == "est" and "~" or "", c.xp) or "?", c.minutes, c.score, verdict)
+        print("  %-30s L%-2d %6s xp %4.0f min %5.0f/min  %s%s", U.Trunc(c.name, 30), c.level,
+              c.xp and string.format("%s%.0f", c.src == "est" and "~" or "", c.xp) or "?", c.minutes, c.score, verdict, (c.chainXP or 0) > 0 and " |cffaaaaaa+ chain|r" or "")
         local arith = self:ObjectiveText(c.objs)
         if arith then print("    %s", arith) end
+        for _, f in ipairs(c.chain or {}) do print("    %s", ChainText(f)) end
     end
 end
 
@@ -605,5 +723,7 @@ function LP:PrintZones()
 end
 
 LP.messages = {
-    FO_QUEST_TURNED_IN = function(self) self.zoneCache = nil end,
+    FO_QUEST_ACCEPTED = function(self) self.chains = nil end,
+    FO_QUEST_TURNED_IN = function(self) self.zoneCache, self.chains = nil, nil end,
+    FO_LEVEL_UP = function(self) self.chains = nil end,
 }

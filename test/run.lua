@@ -1050,6 +1050,47 @@ QE.db.history["208/1"] = nil
 S.qdb.quests[208] = nil S.qdb.items[4107] = nil FO.QuestDB:Forget(208) FO.QuestDB:InvalidateScan()
 SlashCmdList.FOREVEROPTIMIZER("guide sync")
 check(#LPm.plan.steps == 5, "the plan is back to five steps without the fang quest")
+-- chain look-ahead: turning in 101 at Nimboya unlocks 203 "Chained" at Nimboya; a follow-up given on another map is found but not counted
+S.qdb.quests[209] = { name = "Far Chain", questLevel = 24, requiredLevel = 22, startedBy = { { 2499 } }, finishedBy = { { 2499 } }, objectives = {}, preQuestSingle = { 102 } }
+FO.QuestDB:Forget(209) FO.QuestDB:InvalidateScan()
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+lplan = LPm.plan
+local lf = LPm:FollowUps(101)
+check(#lf == 1 and lf[1].id == 203 and lf[1].xp == 2510 and LPm:FollowUps(101) == lf, "follow-up finder: 101 unlocks Chained (~2510 xp), cached")
+check(#LPm:FollowUps(102) == 1 and LPm:FollowUps(102)[1].id == 209 and #LPm:FollowUps(201) == 0 and #LPm:FollowUps(203) == 0, "the finder sees the far follow-up of 102 and nothing for the rest")
+local lt101 = lplan.steps[lidx("turnin", 101)]
+check(lt101 and lt101.chain and #lt101.chain == 1 and lt101.chain[1].id == 203 and lt101.chain[1].same and lt101.chain[1].giver == "Nimboya", "the turn-in step for 101 carries chain = {203} at the same NPC")
+check(lt101.chainXP == 2510 and lt101.xp == LPm:RewardXP(101) + 2510, "its xp includes the follow-up's estimate (" .. tostring(lt101.xp) .. ")")
+local lt102 = lplan.steps[lidx("turnin", 102)]
+check(lt102 and lt102.chain == nil and lt102.chainXP == nil, "a follow-up given on another map is not counted")
+check((LPm:StepDetail(lt101) or ""):find("then: Chained continues here", 1, true) ~= nil, "the step's detail line says the chain continues here")
+SlashCmdList.FOREVEROPTIMIZER("guide plan") check(outHas("then: Chained continues here"), "/fo guide plan shows it")
+LPm.currentKey = lt101.key
+SlashCmdList.FOREVEROPTIMIZER("guide why") check(outHas("chain: turning in here unlocks Chained"), "/fo guide why explains the chain value of the current step")
+LPm.currentKey = nil
+-- a candidate that starts a chain at its finisher is worth the follow-up too
+S.qdb.quests[210] = { name = "Chain Start", questLevel = 24, requiredLevel = 22, startedBy = { { 2497 } }, finishedBy = { { 2497 } }, objectives = {} }
+S.qdb.quests[211] = { name = "Chain Second", questLevel = 24, requiredLevel = 22, startedBy = { { 2497 } }, finishedBy = { { 2497 } }, objectives = {}, preQuestSingle = { 210 } }
+FO.QuestDB:Forget(210) FO.QuestDB:Forget(211) FO.QuestDB:InvalidateScan()
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+local lstart, lsecond for _, c in ipairs(LPm.plan.cands) do if c.id == 210 then lstart = c elseif c.id == 211 then lsecond = c end end
+check(lstart and not lsecond and lstart.chain and #lstart.chain == 1 and lstart.chain[1].id == 211 and lstart.chainXP == 2680 and lstart.value == lstart.xp * lstart.fade + 2680 and LPm.plan.chosen[210],
+      "a candidate that starts a chain counts the follow-up into its value (" .. tostring(lstart and lstart.value) .. ")")
+SlashCmdList.FOREVEROPTIMIZER("guide why") check(outHas("+ chain") and outHas("then: Chain Second continues here"), "/fo guide why marks the chain start")
+-- once 101 is turned in while standing at Nimboya, the replan's first step is the follow-up's pickup there: the router needs no change
+S.qdb.completed[101] = true
+local l101 = table.remove(S.quests, 1)
+S.pos.x, S.pos.y = 0.48, 0.85
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+local lfirst = LPm.plan.steps[1]
+check(lfirst and lfirst.kind == "pickup" and lfirst.quests[203] and LPm.plan.chosen[203] and #LPm:FollowUps(101) == 0, "after the turn-in the follow-up at the NPC is the first step and no longer a follow-up")
+S.qdb.completed[101] = nil
+table.insert(S.quests, 1, l101)
+S.pos.x, S.pos.y = 0.40, 0.50
+S.qdb.quests[209] = nil S.qdb.quests[210] = nil S.qdb.quests[211] = nil
+FO.QuestDB:Forget(209) FO.QuestDB:Forget(210) FO.QuestDB:Forget(211) FO.QuestDB:InvalidateScan()
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+check(#LPm.plan.steps == 5 and LPm.plan.steps[lidx("turnin", 101)] ~= nil, "the plan is back to five steps without the chain quests")
 SlashCmdList.FOREVEROPTIMIZER("guide plan") check(outHas("Live route on") and outHas("left out: Group Thing (group quest)"), "/fo guide plan prints the steps and what was left out")
 SlashCmdList.FOREVEROPTIMIZER("guide list") check(outHas("0. Live route") and outHas("(active)"), "/fo guide list shows the live route as active")
 -- another map with nothing to pick up: turn-ins elsewhere, then the zone with the most xp on offer

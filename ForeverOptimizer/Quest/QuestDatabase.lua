@@ -147,7 +147,8 @@ end
 -- ---------------------------------------------------------------------------
 -- Eligibility and availability
 -- ---------------------------------------------------------------------------
-local function Completed(qid)
+local function Completed(qid, done)
+    if done and done[qid] then return true end
     return C_QuestLog and C_QuestLog.IsQuestFlaggedCompleted and Call(C_QuestLog.IsQuestFlaggedCompleted, qid) == true
 end
 
@@ -177,25 +178,26 @@ function Q:InLogSet()
     return set
 end
 
--- true when the player could pick this quest up right now
-function Q:Available(q, level, inLog)
+-- true when the player could pick this quest up right now. `done` = { [qid] = true } quests to treat
+-- as completed on top of the flags (the planner's chain look-ahead: what a turn-in would unlock).
+function Q:Available(q, level, inLog, done)
     inLog = inLog or self:InLogSet()
-    if Completed(q.id) and q.special % 2 == 0 then return false, "completed" end
+    if Completed(q.id, done) and q.special % 2 == 0 then return false, "completed" end
     if inLog[q.id] then return false, "in log" end
     local ok, why = self:Eligible(q, level)
     if not ok then return false, why end
     if q.preSingle and #q.preSingle > 0 then
         local any = false
-        for _, pid in ipairs(q.preSingle) do if Completed(math.abs(pid)) then any = true break end end
+        for _, pid in ipairs(q.preSingle) do if Completed(math.abs(pid), done) then any = true break end end
         if not any then return false, "prerequisite" end
     end
     if q.preGroup and #q.preGroup > 0 then
-        for _, pid in ipairs(q.preGroup) do if not Completed(math.abs(pid)) then return false, "prerequisite" end end
+        for _, pid in ipairs(q.preGroup) do if not Completed(math.abs(pid), done) then return false, "prerequisite" end end
     end
     if q.exclusiveTo then
-        for _, xid in ipairs(q.exclusiveTo) do if Completed(xid) or inLog[xid] then return false, "exclusive" end end
+        for _, xid in ipairs(q.exclusiveTo) do if Completed(xid, done) or inLog[xid] then return false, "exclusive" end end
     end
-    if q.nextInChain ~= 0 and Completed(q.nextInChain) then return false, "chain done" end
+    if q.nextInChain ~= 0 and Completed(q.nextInChain, done) then return false, "chain done" end
     if q.parent ~= 0 and not inLog[q.parent] then return false, "parent" end
     return true
 end
