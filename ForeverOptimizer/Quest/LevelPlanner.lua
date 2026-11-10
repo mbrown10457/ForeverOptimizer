@@ -15,17 +15,20 @@ local print = FO:Printer("Quest")
 --               objective patches and turn-ins: nearest first, then 2-opt
 --   chains      a turn-in that unlocks a follow-up at the same NPC (or within a
 --               hundred yards) is worth the follow-up too: "then: X continues here"
+--   training    a new even level with your class trainer near the loop puts a
+--               Train step after the stop nearest to the trainer
 --   elsewhere   turn-ins on other maps follow the loop
 --   leaving     when the map has nothing left, quests that lead away are
 --               picked up last, then the next zone: the map with the most xp
---               on offer for your level, nearer maps counting for more
+--               on offer for your level, nearer maps counting for more; when
+--               your hearth is not there, set it at the zone's inn on arrival
 --
 -- The plan is rebuilt on every quest log change, map change and /fo guide sync.
 -- Without QuestieDB it still routes the quest log; pickups and zones need it.
 -- ===========================================================================
 local LP = FO:NewModule("Quest.LevelPlanner", {
     account = "planner",
-    defaults = { settings = { maxPickups = 12, minShare = 0.1, parkMinutes = 10, zoneBelow = 5, zoneAbove = 3 } },
+    defaults = { settings = { maxPickups = 12, minShare = 0.1, parkMinutes = 10, zoneBelow = 5, zoneAbove = 3 }, chars = {} },
 })
 FO.Planner = LP
 LP.plan = nil          -- { steps, mapID, at, cands, loop, offMap, dry, zone, xp, total }
@@ -33,6 +36,7 @@ LP.parked = {}         -- step key -> GetTime() when skipped
 LP.skipOrder = {}      -- keys in the order they were skipped (for Back)
 LP.zoneCache = nil
 LP.chains = nil        -- { band, by = { [qid] = { quest ids it gates } }, byQuest = { [qid] = follow-ups } }
+LP.hearthShown = nil   -- { mapID, bind } the hearth step last planned, so HEARTHSTONE_BOUND knows what it answered
 
 local RUN = 7 * 60     -- yards per minute on foot
 
@@ -385,9 +389,90 @@ function LP:NextZone()
 end
 
 -- ---------------------------------------------------------------------------
+-- Training and the hearth
+-- ---------------------------------------------------------------------------
+-- What the character has done is kept per character in the planner's account db: the level last
+-- trained at (TRAINER_CLOSED) and the hearth step answered (HEARTHSTONE_BOUND). Nothing else is saved.
+local TRAIN_YARDS = 400
+
+function LP:CharState()
+    local key = FO.charKey or U.CharKey()
+    local c = self.db.chars[key]
+    if not c then c = {} self.db.chars[key] = c end
+    return c
+end
+
+-- Vanilla trainers teach new ranks every even level: the level your trainer has something for
+local function TrainLevel(level) return level - level % 2 end
+
+-- A Train step when the current even level is above the one last trained at and a trainer of your
+-- class stands on this map within TRAIN_YARDS of a loop stop (of you, when the loop is empty).
+-- Returns the step and the index of the stop it follows (0 for none).
+function LP:TrainStep(mapID, stops, px, py)
+    local QDB = FO.QuestDB
+    if not (QDB and QDB.available) then return nil end
+    local level = TrainLevel(Level())
+    if level < 2 or level <= (self:CharState().trainedAt or 0) then return nil end
+    local best, bestD, after
+    for _, t in ipairs(QDB:Trainers(mapID, FO.Player.classLocal)) do
+        if #stops == 0 then
+            local d = px and Yards(mapID, px, py, t.x, t.y) or nil
+            if d and d <= TRAIN_YARDS and (not bestD or d < bestD) then best, bestD, after = t, d, 0 end
+        else
+            for i, st in ipairs(stops) do
+                local d = Yards(mapID, st.x, st.y, t.x, t.y)
+                if d <= TRAIN_YARDS and (not bestD or d < bestD) then best, bestD, after = t, d, i end
+            end
+        end
+    end
+    if not best then return nil end
+    return { kind = "train", key = "train:" .. level, npc = best.name, npcID = best.id, mapID = mapID, x = best.x, y = best.y, quests = {},
+             short = best.name, label = "Train at " .. best.name, note = string.format("level %d spells", level), leg = bestD, level = level }, after
+end
+
+-- The subzone an NPC stands in when the client can name its area, else the map
+local function Place(row)
+    local name
+    if row.zoneID and row.zoneID > 0 and C_Map and C_Map.GetAreaInfo then
+        local ok, r = pcall(C_Map.GetAreaInfo, row.zoneID)
+        name = ok and U.Str(r) or nil
+    end
+    return name or U.MapName(row.mapID)
+end
+
+local function BindNames(bind, name)
+    return bind ~= "" and type(name) == "string" and name ~= "" and bind:lower():find(name:lower(), 1, true) ~= nil
+end
+
+-- A Set hearth step for the map you are about to leave for (the zone step, else the first step when it
+-- is a turn-in elsewhere): when your bind location names neither that map nor the inn's subzone, the
+-- step has not been answered since it was shown, and an innkeeper stands there. Nearest inn to where
+-- the plan goes on that map.
+function LP:HearthStep(dest, dx, dy)
+    local QDB = FO.QuestDB
+    if not (QDB and QDB.available and dest) then return nil end
+    local bind = U.Str(GetBindLocation and GetBindLocation()) or ""
+    if BindNames(bind, U.MapName(dest)) then return nil end
+    local best, bestD
+    for _, inn in ipairs(QDB:Innkeepers(dest)) do
+        local d = dx and Yards(dest, dx, dy, inn.x, inn.y) or 0
+        if not bestD or d < bestD then best, bestD = inn, d end
+    end
+    if not best then return nil end
+    local place = Place(best)
+    if BindNames(bind, place) then return nil end
+    local h = self:CharState().hearth
+    if h and h.mapID == dest and h.was ~= bind then return nil end   -- answered: the bind changed after the step was shown
+    self.hearthShown = { mapID = dest, bind = bind }
+    return { kind = "hearth", key = "hearth:" .. dest, npc = best.name, npcID = best.id, mapID = dest, x = best.x, y = best.y, quests = {}, place = place,
+             short = best.name .. " in " .. place, label = "Set hearth at " .. best.name,
+             note = place .. " inn; your hearth is at " .. (bind ~= "" and bind or "nowhere") }
+end
+
+-- ---------------------------------------------------------------------------
 -- Steps
 -- ---------------------------------------------------------------------------
--- step = { kind = "pickup"|"do"|"turnin"|"away"|"zone", key, mapID, x, y, short, label (with verb), leg,
+-- step = { kind = "pickup"|"do"|"turnin"|"away"|"zone"|"train"|"hearth", key, mapID, x, y, short, label (with verb), leg,
 --          quests = { [qid] = title }, note, xp, stop (router stop, on-map kinds),
 --          chain = { { id, name, xp, giver, same }, ... } and chainXP on a turn-in that unlocks follow-ups here }
 local function SortedKeys(t) local k = {} for key in pairs(t or {}) do k[#k + 1] = tostring(key) end table.sort(k) return k end
@@ -397,7 +482,7 @@ local function StopKey(st)
     return st.kind .. ":" .. table.concat(SortedKeys(st.quests), ",")
 end
 
-local VERB = { pickup = "Pick up", ["do"] = "Do", turnin = "Turn in", away = "Pick up", zone = "Go to" }
+local VERB = { pickup = "Pick up", ["do"] = "Do", turnin = "Turn in", away = "Pick up", zone = "Go to", train = "Train", hearth = "Set hearth" }
 
 function LP:StepFromStop(st)
     local step = { kind = st.kind == "objective" and "do" or st.kind, key = StopKey(st), mapID = st.mapID, x = st.x, y = st.y,
@@ -451,7 +536,11 @@ function LP:Plan()
         end
     end
 
-    -- 3. turn-ins elsewhere, grouped by map
+    -- 3. a new even level with a trainer near the loop: train when you pass by
+    local train, after = self:TrainStep(mapID, steps, px, py)
+    if train then table.insert(steps, after + 1, train) end
+
+    -- 4. turn-ins elsewhere, grouped by map
     local away = {}
     for _, o in ipairs(offMap) do
         local rec = QT and QT.db.quests[o.qid]
@@ -479,7 +568,7 @@ function LP:Plan()
         self:AddChain(st)
     end
 
-    -- 4. nothing left here: quests that lead away, then the next zone
+    -- 5. nothing left here: quests that lead away, then the next zone
     local dry = (not loop or #loop.stops == 0) and n == 0
     local zone
     if dry and hasDB then
@@ -496,6 +585,14 @@ function LP:Plan()
                                                        zone.yards and string.format(", %.0f yd", zone.yards) or "") }
         end
     end
+
+    -- 6. leaving for a map your hearth is not on: set it at the inn on arrival
+    self.hearthShown = nil
+    local first = steps[1]
+    local hearth
+    if zone then hearth = self:HearthStep(zone.mapID, zone.x, zone.y)
+    elseif first and first.kind == "turnin" and first.elsewhere then hearth = self:HearthStep(first.mapID, first.x, first.y) end
+    if hearth then table.insert(steps, zone and #steps + 1 or 2, hearth) end
 
     local xp = 0
     for _, st in ipairs(steps) do if st.kind == "turnin" and st.xp then xp = xp + st.xp end end
@@ -603,6 +700,10 @@ function LP:StepText(st, plain)
         return string.format("Turn in %s to %s%s%s", Gold(plain, what), st.npc or "?", st.elsewhere and (" in " .. U.MapName(st.mapID)) or "", coords)
     elseif st.kind == "zone" then
         return "Go to " .. Gold(plain, st.short or "?")
+    elseif st.kind == "train" then
+        return "Train at " .. Gold(plain, st.npc or "?") .. coords
+    elseif st.kind == "hearth" then
+        return "Set hearth at " .. Gold(plain, st.npc or "?") .. " in " .. (st.place or U.MapName(st.mapID)) .. coords
     end
     return st.label or "?"
 end
@@ -611,7 +712,9 @@ end
 function LP:ArrowLabel(st)
     if st.kind == "pickup" or st.kind == "away" then return "Pick up: " .. (st.npc or "?")
     elseif st.kind == "turnin" then return "Turn in: " .. (st.npc or "?")
-    elseif st.kind == "zone" then return "Go to: " .. (st.short or "?") end
+    elseif st.kind == "zone" then return "Go to: " .. (st.short or "?")
+    elseif st.kind == "train" then return "Train: " .. (st.npc or "?")
+    elseif st.kind == "hearth" then return "Hearth: " .. ((st.npc or "?"):gsub("^Innkeeper ", "")) end
     return st.short or st.label or "?"
 end
 
@@ -692,7 +795,9 @@ function LP:Why()
             print("  nearest stop of the loop that is ready: objectives come before their turn-in, pickups before their objectives.")
         elseif cur.kind == "turnin" then print("  the loop here is done; this turn-in is on another map.")
         elseif cur.kind == "away" then print("  nothing left on this map; this quest continues elsewhere, so take it before you go.")
-        elseif cur.kind == "zone" then print("  nothing left on this map; this zone has the most xp on offer for your level.") end
+        elseif cur.kind == "zone" then print("  nothing left on this map; this zone has the most xp on offer for your level.")
+        elseif cur.kind == "train" then print("  level %d has new ranks and this trainer is within %d yards of the loop; Skip parks it, closing a trainer window counts it done.", cur.level or 0, TRAIN_YARDS)
+        elseif cur.kind == "hearth" then print("  the route leaves for %s and your hearth is not there; the inn nearest to where the plan goes.", U.MapName(cur.mapID)) end
         if cur.chain then
             local names = {}
             for _, f in ipairs(cur.chain) do names[#names + 1] = f.name end
@@ -721,6 +826,31 @@ function LP:PrintZones()
         print("  %-24s %3d quests  ~%6.0f xp  %s%s", U.Trunc(r.name, 24), r.n, r.xp, r.yards and string.format("%.0f yd", r.yards) or "far", r.here and "  |cff80ff80(here)|r" or "")
     end
 end
+
+-- The NPC id behind a unit's GUID ("Creature-0-...-<id>-..."), nil for players and unknowns
+local function UnitNpcID(unit)
+    local guid = UnitGUID and UnitGUID(unit)
+    return U.Num(type(guid) == "string" and guid:match("^Creature%-%d+%-%d+%-%d+%-%d+%-(%d+)%-"))
+end
+
+local function Reschedule()
+    local G = FO.Guide
+    if G and G.live and G.Schedule then G:Schedule() end
+end
+
+LP.events = {
+    -- a trainer window closed: unless the database says it was another class's trainer, you trained at this level
+    TRAINER_CLOSED = function(self)
+        local QDB, id = FO.QuestDB, UnitNpcID("npc")
+        if id and QDB and QDB.available and QDB:IsClassTrainer(id, FO.Player.classLocal) == false then return end
+        local c = self:CharState()
+        if Level() > (c.trainedAt or 0) then c.trainedAt = Level() Reschedule() end
+    end,
+    HEARTHSTONE_BOUND = function(self)
+        local shown = self.hearthShown
+        if shown then self:CharState().hearth = { mapID = shown.mapID, was = shown.bind } Reschedule() end
+    end,
+}
 
 LP.messages = {
     FO_QUEST_ACCEPTED = function(self) self.chains = nil end,

@@ -1093,16 +1093,62 @@ SlashCmdList.FOREVEROPTIMIZER("guide sync")
 check(#LPm.plan.steps == 5 and LPm.plan.steps[lidx("turnin", 101)] ~= nil, "the plan is back to five steps without the chain quests")
 SlashCmdList.FOREVEROPTIMIZER("guide plan") check(outHas("Live route on") and outHas("left out: Group Thing (group quest)"), "/fo guide plan prints the steps and what was left out")
 SlashCmdList.FOREVEROPTIMIZER("guide list") check(outHas("0. Live route") and outHas("(active)"), "/fo guide list shows the live route as active")
--- another map with nothing to pick up: turn-ins elsewhere, then the zone with the most xp on offer
+-- training: a hunter trainer 72 yards from Kebok's turn-in, the character level 23 and last trained at 20, puts "train:22" right after that stop
+S.qdb.npcs[3000] = { name = "Jen'shan", subName = "Hunter Trainer", npcFlags = 48, spawns = { [33] = { { 41.0, 61.0 } } } }
+S.qdb.npcs[3001] = { name = "Nartok", subName = "Warlock Trainer", npcFlags = 48, spawns = { [33] = { { 41.0, 60.0 } } } }
+S.qdb.npcs[3002] = { name = "Innkeeper Grosk", subName = "Innkeeper", npcFlags = 65536, spawns = { [33] = { { 47.0, 84.0 } } } }
+FO.QuestDB:InvalidateServices()
+check(#FO.QuestDB:Trainers(1434) == 2 and #FO.QuestDB:Trainers(1434, "Hunter") == 1 and FO.QuestDB:Trainers(1434, "Hunter")[1].name == "Jen'shan" and #FO.QuestDB:Innkeepers(1434) == 1 and #FO.QuestDB:Trainers(1426) == 0,
+      "the NPC index finds trainers and innkeepers per map and filters trainers by class")
+check(FO.QuestDB:IsClassTrainer(3000, "Hunter") == true and FO.QuestDB:IsClassTrainer(3001, "Hunter") == false and FO.QuestDB:IsClassTrainer(9999, "Hunter") == nil, "IsClassTrainer: yours, another class's, unknown")
+LPm:CharState().trainedAt = 20
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+lplan = LPm.plan
+local ltrain = lidx("train")
+local ltstep = ltrain and lplan.steps[ltrain]
+check(ltrain and #lplan.steps == 6 and ltstep.key == "train:22" and ltstep.npc == "Jen'shan" and lplan.steps[ltrain - 1].kind == "turnin" and lplan.steps[ltrain - 1].npc == "Kebok",
+      "a train step follows the loop stop nearest to the trainer (" .. table.concat((function() local k = {} for _, st in ipairs(lplan.steps) do k[#k + 1] = st.kind end return k end)(), ",") .. ")")
+check(ltstep and LPm:StepText(ltstep, true) == "Train at Jen'shan (41.0, 61.0)" and LPm:ArrowLabel(ltstep) == "Train: Jen'shan" and (LPm:StepDetail(ltstep) or ""):find("level 22 spells", 1, true) ~= nil,
+      "train step text, arrow label and detail (" .. tostring(ltstep and LPm:StepText(ltstep, true)) .. ")")
+LPm.currentKey = ltstep and ltstep.key
+SlashCmdList.FOREVEROPTIMIZER("guide skip")
+check(LPm.parked["train:22"] and LPm:Current() and LPm:Current().key ~= "train:22", "skip parks the train step")
+SlashCmdList.FOREVEROPTIMIZER("guide back")
+check(not LPm.parked["train:22"] and LPm:Current().key == "train:22", "back brings it back")
+SlashCmdList.FOREVEROPTIMIZER("guide why") check(outHas("level 22 has new ranks"), "/fo guide why explains the train step")
+LPm.currentKey = nil
+S.fire("TRAINER_CLOSED")
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+lplan = LPm.plan
+check(LPm:CharState().trainedAt == 23 and lidx("train") == nil and #lplan.steps == 5, "closing the trainer window records level 23 and the train step is gone (" .. tostring(LPm:CharState().trainedAt) .. ", " .. #lplan.steps .. ")")
+-- another map with nothing to pick up: turn-ins elsewhere, then the zone with the most xp on offer, then the hearth at that zone's inn
 S.pos.map = 1426
 GD:Refresh("tick")
 lplan = LPm.plan
 lkinds = {} for _, st in ipairs(lplan.steps) do lkinds[#lkinds + 1] = st.kind end
-check(lplan.dry and #lplan.steps == 3 and lkinds[1] == "turnin" and lplan.steps[1].elsewhere and lkinds[3] == "zone" and lplan.steps[3].mapID == 1434, "dry map: turn-ins elsewhere then the next zone (" .. table.concat(lkinds, ",") .. ")")
+check(lplan.dry and #lplan.steps == 4 and lkinds[1] == "turnin" and lplan.steps[1].elsewhere and lkinds[3] == "zone" and lplan.steps[3].mapID == 1434, "dry map: turn-ins elsewhere then the next zone (" .. table.concat(lkinds, ",") .. ")")
 check(lplan.zone and lplan.zone.n == 2 and lplan.zone.yards and lplan.zone.yards > 0, "zone row counts the quests on offer and the distance (" .. tostring(lplan.zone and lplan.zone.n) .. ")")
+local lhearth = lplan.steps[4]
+check(lhearth and lhearth.kind == "hearth" and lhearth.key == "hearth:1434" and lhearth.mapID == 1434 and lhearth.npc == "Innkeeper Grosk" and lhearth.note == "Stranglethorn Vale inn; your hearth is at Booty Bay",
+      "the hearth step follows the zone step when the bind location is not there (" .. tostring(lhearth and lhearth.note) .. ")")
+check(lhearth and LPm:StepText(lhearth, true) == "Set hearth at Innkeeper Grosk in Stranglethorn Vale (47.0, 84.0)" and LPm:ArrowLabel(lhearth) == "Hearth: Grosk", "hearth step text and arrow label (" .. tostring(lhearth and LPm:StepText(lhearth, true)) .. ")")
+S.player.bind = "Stranglethorn Vale"
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+check(#LPm.plan.steps == 3, "a bind location that names the zone needs no hearth step")
+S.player.bind = "Booty Bay"
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+check(#LPm.plan.steps == 4 and LPm.hearthShown and LPm.hearthShown.mapID == 1434, "the hearth step is back with the old bind")
+S.player.bind = "Grom'gol"
+S.fire("HEARTHSTONE_BOUND")
+SlashCmdList.FOREVEROPTIMIZER("guide sync")
+check(LPm:CharState().hearth and LPm:CharState().hearth.was == "Booty Bay" and #LPm.plan.steps == 3, "binding after the step was shown answers it")
+S.player.bind = "Booty Bay"
+LPm:CharState().hearth = nil
 SlashCmdList.FOREVEROPTIMIZER("guide zones") check(outHas("Zones with quests for level 23") and outHas("2 quests"), "/fo guide zones ranks maps")
 check(AR.target and AR.target.label:find("Turn in: ", 1, true) and AR.target.mapID == 1434, "arrow points across maps at the first turn-in (" .. tostring(AR.target and AR.target.label) .. ")")
 S.pos.map = 1434
+S.qdb.npcs[3000] = nil S.qdb.npcs[3001] = nil S.qdb.npcs[3002] = nil FO.QuestDB:InvalidateServices()
+LPm:CharState().trainedAt = nil
 S.qdb.quests[207] = nil FO.QuestDB:Forget(207) FO.QuestDB:InvalidateScan()
 SlashCmdList.FOREVEROPTIMIZER("guide use 1")
 check(not GD.live and GD.route and GD.route.key == "orc-troll-1-20", "/fo guide use returns to the preset route")
